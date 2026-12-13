@@ -54,7 +54,7 @@ all = [
     "pi-agent-harness-lc==1.5.0",
     "pi-agent-cli-lc==1.5.0",
 ]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "ruff==0.16.0"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "ruff==0.16.0", "mypy==2.4.1"]
 
 [tool.uv.workspace]
 members = ["packages/pi-agent-harness", "packages/pi-agent-cli", "packages/pi-web-access", "packages/pi-goal-x", "packages/pi-dynamic-workflows", "packages/pi-mcp", "packages/pi-codemode", "packages/pi-computer-use", "packages/pi-chat-gateway"]
@@ -80,6 +80,30 @@ markers = [
     "real_cua: tests that drive a live local cua-driver desktop runtime (left out of a plain run; select with -m real_cua)",
 ]
 
+[tool.mypy]
+# Type check in CI (the "Type check" job of ci.yml), on Linux and with --platform win32, so the
+# Windows branches are checked too. Start: pi_agent_core; the harness and the CLI come next.
+# The flags below make each ``# type: ignore`` a checked statement: it must name an error code,
+# and it must still hide an error.
+python_version = "3.11"
+files = ["pi_agent_core"]
+exclude = ["^pi_agent_core/tests/"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+enable_error_code = ["ignore-without-code"]
+
+[[tool.mypy.overrides]]
+# Optional providers: the adapter imports them on first use, and the CI install leaves them out.
+module = ["langchain_anthropic", "langchain_anthropic.*", "langchain", "langchain.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Allowed for now: the sandbox child (stdlib only) builds module proxies at run time and calls
+# per-platform APIs (resource, ctypes.WinDLL) behind its own checks. A change to it must run
+# on Linux and on Windows (AGENTS.md), so its typing is a change of its own.
+module = ["pi_agent_core.sandbox.child"]
+ignore_errors = true
+
 [tool.ruff]
 target-version = "py311"
 line-length = 100
@@ -94,9 +118,31 @@ select = [
     "B",     # flake8-bugbear
     "SIM",   # flake8-simplify
     "RUF",   # ruff-specific rules
+    "PGH",   # a `noqa` or `type: ignore` names its code
+    "DTZ",   # a datetime knows its time zone
+    "T20",   # no print in library code: a stray print corrupts the ACP stream on stdout
+    "TID251", # the banned APIs below
 ]
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.system".msg = "Runs a shell with the whole string. Use subprocess.run with a list of arguments."
+"os.popen".msg = "Runs a shell with the whole string. Use subprocess.run with a list of arguments."
+"subprocess.getoutput".msg = "Runs a shell and hides the exit code. Use subprocess.run with a list of arguments and check=True."
+"subprocess.getstatusoutput".msg = "Runs a shell with the whole string. Use subprocess.run with a list of arguments."
+"datetime.datetime.utcnow".msg = "Gives a naive datetime. Use datetime.now(UTC)."
+"datetime.datetime.utcfromtimestamp".msg = "Gives a naive datetime. Use datetime.fromtimestamp(ts, UTC)."
+
 [tool.ruff.lint.per-file-ignores]
+# Programs that talk to a person on a terminal: print is their output.
+"scripts/**" = ["T20"]
+"examples/**" = ["T20"]
+"packaging/**" = ["T20"]
+"vscode/test/**" = ["T20"]
+"**/tests/**" = ["T20"]
+"packages/pi-chat-gateway/pi_chat_gateway/cli.py" = ["T20"]
+"packages/pi-agent-cli/pi_agent_cli/daemon_cli.py" = ["T20"]
+"packages/pi-agent-cli/pi_agent_cli/__main__.py" = ["T20"]
+"packages/pi-agent-cli/pi_agent_cli/headless.py" = ["T20"]
 "packages/pi-dynamic-workflows/pi_dynamic_workflows/builtin_workflows.py" = ["E501"]
 # The gateway's own words in Chinese use full-width punctuation, which RUF001 reads as confusable.
 "packages/pi-chat-gateway/pi_chat_gateway/texts.py" = ["RUF001", "E501"]
