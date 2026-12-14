@@ -113,6 +113,8 @@ enum Reply {
     Text(&'static str),
     Stop(StopReason, &'static str),
     ToolCall,
+    ThinkingLengthCutoff,
+    Empty,
     Hang,
 }
 
@@ -175,6 +177,24 @@ impl StreamFn for Scripted {
                 builder.tool_call_delta("{}");
                 builder.end_block();
                 builder.done(StopReason::ToolUse);
+            }
+            Reply::ThinkingLengthCutoff => {
+                builder.set_usage(&zycode_core::Usage {
+                    input: 500,
+                    output: 16,
+                    total_tokens: 516,
+                    cost: zycode_core::messages::UsageCost {
+                        total: 0.0002,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                builder.thinking_delta("reasoning step");
+                builder.end_block();
+                builder.done(StopReason::Length);
+            }
+            Reply::Empty => {
+                return stream_of(Vec::new());
             }
             Reply::Hang => {
                 options.signal.cancelled().await;
@@ -383,6 +403,7 @@ async fn a_slow_model_times_out_and_three_failures_open_the_breaker() {
         .await;
     assert_eq!(answer.rule_id, "model.breaker_open");
     assert_eq!(stream.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(classifier.stats().calls, 3);
     // After the pause one request goes out; an answer that can be read closes the breaker.
     *now.lock().unwrap() = 301.0;
     let answer = classifier
@@ -486,4 +507,94 @@ async fn a_cancel_ends_the_request_as_a_cancelled_ask() {
     classifier.cancel();
     let answer = task.await.unwrap();
     assert_eq!(answer.rule_id, "model.cancelled");
+}
+
+#[tokio::test]
+async fn thinking_length_cutoff_retries_once_with_headroom_and_caches() {
+    let stream = Scripted::new(vec![
+        Reply::ThinkingLengthCutoff,
+        Reply::Text("ALLOW"),
+        Reply::Text("ASK DESTRUCTIVE"),
+    ]);
+    let classifier = ModelClassifier::default();
+    let first = classifier
+        .classify(
+            &bash("ls"),
+            || Some(target(stream.clone())),
+            60.0,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(first.allows());
+    assert_eq!(stream.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(classifier.stats().calls, 2);
+    {
+        let seen = stream.seen.lock().unwrap();
+        assert_eq!(seen[0].1.max_tokens, Some(16));
+        assert_eq!(
+            seen[1].1.max_tokens,
+            Some(zycode_safety::classifier::THINKING_RETRY_MAX_OUTPUT_TOKENS)
+        );
+    }
+
+    // Second call uses cached headroom directly in one request.
+    let second = classifier
+        .classify(
+            &bash("rm -rf /"),
+            || Some(target(stream.clone())),
+            60.0,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(!second.allows());
+    assert_eq!(second.reason, Reason::Destructive);
+    assert_eq!(stream.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(classifier.stats().calls, 3);
+    let seen = stream.seen.lock().unwrap();
+    assert_eq!(
+        seen[2].1.max_tokens,
+        Some(zycode_safety::classifier::THINKING_RETRY_MAX_OUTPUT_TOKENS)
+    );
+}
+
+#[tokio::test]
+async fn visible_text_length_cutoff_does_not_retry() {
+    let stream = Scripted::new(vec![Reply::Stop(StopReason::Length, "ALLOW")]);
+    let classifier = ModelClassifier::default();
+    let answer = classifier
+        .classify(
+            &bash("ls"),
+            || Some(target(stream.clone())),
+            60.0,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(!answer.allows());
+    assert_eq!(answer.rule_id, "model.unparseable");
+    assert_eq!(stream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn failed_retry_preserves_first_attempt_tokens_and_call_count() {
+    let stream = Scripted::new(vec![Reply::ThinkingLengthCutoff, Reply::Empty]);
+    let classifier = ModelClassifier::default();
+    let answer = classifier
+        .classify(
+            &bash("ls"),
+            || Some(target(stream.clone())),
+            60.0,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(!answer.allows());
+    assert_eq!(answer.rule_id, "model.request_failed");
+    assert_eq!(stream.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(classifier.stats().calls, 2);
+    assert_eq!(answer.tokens_in, 500);
+    assert_eq!(answer.tokens_out, 16);
+    assert!((answer.cost_usd - 0.0002).abs() < 1e-9);
+    let stats = classifier.stats();
+    assert_eq!(stats.tokens_in, 500);
+    assert_eq!(stats.tokens_out, 16);
+    assert!((stats.cost_usd - 0.0002).abs() < 1e-9);
 }
