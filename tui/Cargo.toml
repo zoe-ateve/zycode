@@ -58,7 +58,6 @@ members = [
     "crates/codegen/pi-workspace-daemon",
     "crates/codegen/pi-workspace-types",
     "crates/codegen/pi-hunk-tracker",
-    "crates/codegen/pi-mixpanel",
     "crates/codegen/pi-prompt-queue",
     "crates/codegen/pi-ratatui-inline",
     "crates/codegen/pi-ratatui-textarea",
@@ -307,7 +306,6 @@ pi-version = { path = "crates/codegen/pi-version" }
 pi-workspace = { path = "crates/codegen/pi-workspace" }
 pi-workspace-types = { path = "crates/codegen/pi-workspace-types" }
 pi-interjection-core = { path = "crates/common/pi-interjection-core" }
-pi-mixpanel = { path = "crates/codegen/pi-mixpanel" }
 pi-prompt-queue = { path = "crates/codegen/pi-prompt-queue" }
 pi-proto-build = { path = "crates/build/pi-proto-build" }
 pi-ratatui-inline = { path = "crates/codegen/pi-ratatui-inline" }
@@ -324,9 +322,13 @@ pi-tty-utils = { path = "crates/codegen/pi-tty-utils" }
 zbus = { version = "5" }
 zstd = "0.13"
 
+# `panic = "unwind"` (Phase 3, decision B3, docs/specs/2026-12-15-phase3-in-process-pi-rust.md):
+# `zypi` will run the `pi-rust` agent in its own process, and the agent's `catch_unwind`
+# needs unwinding. Every panic outside an agent scope still aborts the process
+# (`pi_crash_handler::panic_policy::install_abort_on_panic`, called first in `main`).
 [profile.release]
 incremental = true
-panic = "abort"
+panic = "unwind"
 
 # Hardened release profile for shipping to end users (alpha + stable).
 # Use `cargo build --profile release-dist` for distribution builds.
@@ -375,7 +377,7 @@ codegen-units = 1
 strip = true
 
 [profile.dev]
-panic = "abort"
+panic = "unwind"
 split-debuginfo = "unpacked"
 codegen-units = 128
 debug = "line-tables-only"
