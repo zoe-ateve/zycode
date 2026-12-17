@@ -88,6 +88,50 @@ pub struct GrokComConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_method: Option<PreferredAuthMethod>,
 }
+impl GrokComConfig {
+    /// Reads `[grok_com_config]` from a merged `config.toml`. `[auth]` is a short alias for it
+    /// (`[grok_com_config]` wins key by key). Then `oidc` and `oauth2` come from the environment
+    /// when the file sets neither. The agent `Config` reads the table in the same way.
+    pub fn from_toml(raw_config: &toml::Value) -> Result<Self, String> {
+        let expanded = expand_auth_alias(raw_config);
+        let mut config = match expanded.get("grok_com_config") {
+            Some(table) => table.clone().try_into::<Self>().map_err(|e| e.to_string())?,
+            None => Self::default(),
+        };
+        config.apply_env_fallbacks();
+        Ok(config)
+    }
+    /// Fills `oidc`, and then `oauth2`, from the environment when the config sets neither.
+    pub(crate) fn apply_env_fallbacks(&mut self) {
+        if self.oidc.is_none() {
+            self.oidc = OidcAuthConfig::from_env();
+        }
+        if self.oidc.is_none() && self.oauth2.is_none() {
+            self.oauth2 = OAuth2ProviderConfig::from_env();
+        }
+    }
+}
+/// If the TOML contains `[auth]`, copy its contents under `[grok_com_config]`.
+/// `[grok_com_config]` takes precedence if both are present (explicit wins).
+///
+/// This lets customers write the shorter `[auth.oidc]` instead of `[grok_com_config.oidc]`.
+pub(crate) fn expand_auth_alias(raw_config: &toml::Value) -> toml::Value {
+    let mut config = raw_config.clone();
+    if let toml::Value::Table(ref mut table) = config
+        && let Some(auth) = table.remove("auth")
+    {
+        if let Some(gcc) = table.get_mut("grok_com_config") {
+            if let (toml::Value::Table(gcc_table), toml::Value::Table(auth_table)) = (gcc, &auth) {
+                for (k, v) in auth_table {
+                    gcc_table.entry(k.clone()).or_insert(v.clone());
+                }
+            }
+        } else {
+            table.insert("grok_com_config".to_owned(), auth);
+        }
+    }
+    config
+}
 /// Team login restriction. TOML string or array; an empty array fails closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -265,83 +309,6 @@ fn env_lockdown_forced() -> bool {
         .ok()
         .is_some_and(|v| env_flag_enabled(&v))
 }
-/// Env var for the login-team pin. Named `..._TEAM_ID` (the user-facing "team
-/// id") while the config key stays `force_login_team_uuid` for backward
-/// compatibility; the two intentionally differ, so do not rename either.
-const FORCE_LOGIN_TEAM_ID_ENV: &str = "GROK_FORCE_LOGIN_TEAM_ID";
-/// The `GROK_FORCE_LOGIN_TEAM_ID` env override; the env tier in
-/// [`resolve_force_login_team`].
-pub(crate) fn force_login_team_from_env() -> Option<ForceLoginTeam> {
-    let raw = std::env::var(FORCE_LOGIN_TEAM_ID_ENV).ok()?;
-    parse_force_login_team(&raw)
-}
-/// The `force_login_team_uuid` pin from the merged `requirements.toml` / MDM
-/// layers; the non-overridable tier in [`resolve_force_login_team`]. Read live
-/// so the clamp holds on config-load paths that build `GrokComConfig` without a
-/// separate `apply_requirements` pass.
-pub(crate) fn force_login_team_from_requirements() -> Option<ForceLoginTeam> {
-    force_login_team_from_requirements_value(&crate::config::load_merged_requirements()?)
-}
-/// Extract the `force_login_team_uuid` pin from a merged requirements value,
-/// reading the `[grok_com_config]` key and its `[auth]` alias. A present but
-/// unparseable value fails closed (an empty any-of, which blocks login), so a
-/// malformed pin on the highest-trust tier cannot silently drop the restriction.
-fn force_login_team_from_requirements_value(requirements: &toml::Value) -> Option<ForceLoginTeam> {
-    let value = requirements
-        .get("grok_com_config")
-        .and_then(|section| section.get("force_login_team_uuid"))
-        .or_else(|| {
-            requirements
-                .get("auth")
-                .and_then(|section| section.get("force_login_team_uuid"))
-        })?;
-    match value.clone().try_into() {
-        Ok(team) => Some(team),
-        Err(_) => {
-            tracing::warn!(
-                "force_login_team_uuid in requirements.toml is malformed; failing closed"
-            );
-            Some(ForceLoginTeam::AnyOf(vec![]))
-        }
-    }
-}
-/// Resolve the effective login-team pin by tier, highest precedence first:
-/// `requirements.toml` / MDM > `GROK_FORCE_LOGIN_TEAM_ID` env > merged
-/// user/managed `config.toml`. `requirements` is the non-overridable pin; the
-/// env override wins over user config but is clamped by it.
-pub(crate) fn resolve_force_login_team(
-    requirements: Option<ForceLoginTeam>,
-    env: Option<ForceLoginTeam>,
-    config: Option<ForceLoginTeam>,
-) -> Option<ForceLoginTeam> {
-    requirements.or(env).or(config)
-}
-/// Parse a `GROK_FORCE_LOGIN_TEAM_ID` value into a [`ForceLoginTeam`]: a bare
-/// value is a single team, a JSON array is an any-of set (each element trimmed),
-/// and an empty or whitespace-only value yields `None`. A value that looks like
-/// a JSON array but does not parse fails closed (an empty any-of, which blocks
-/// login), so a typo in the array cannot silently drop the restriction.
-fn parse_force_login_team(raw: &str) -> Option<ForceLoginTeam> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.starts_with('[') {
-        match serde_json::from_str::<Vec<String>>(trimmed) {
-            Ok(teams) => Some(ForceLoginTeam::AnyOf(
-                teams.into_iter().map(|t| t.trim().to_owned()).collect(),
-            )),
-            Err(_) => {
-                tracing::warn!(
-                    "GROK_FORCE_LOGIN_TEAM_ID is not a valid JSON array; failing closed"
-                );
-                Some(ForceLoginTeam::AnyOf(vec![]))
-            }
-        }
-    } else {
-        Some(ForceLoginTeam::Single(trimmed.to_owned()))
-    }
-}
 impl OidcAuthConfig {
     pub(crate) fn from_env() -> Option<Self> {
         let issuer = std::env::var("GROK_OIDC_ISSUER").ok()?;
@@ -433,75 +400,5 @@ mod tests {
         assert_eq!(cfg.preferred_method, Some(PreferredAuthMethod::Oidc));
         let cfg: GrokComConfig = toml::from_str("").expect("parse empty");
         assert_eq!(cfg.preferred_method, None);
-    }
-    /// Every `GROK_FORCE_LOGIN_TEAM_ID` shape: bare value, arrays, empty-array,
-    /// malformed, and empty/whitespace.
-    #[test]
-    fn parse_force_login_team_handles_all_shapes() {
-        assert_eq!(
-            parse_force_login_team("  team-abc  "),
-            Some(ForceLoginTeam::Single("team-abc".into())),
-        );
-        assert_eq!(
-            parse_force_login_team(r#"["  team-a "]"#),
-            Some(ForceLoginTeam::AnyOf(vec!["team-a".into()])),
-        );
-        assert_eq!(
-            parse_force_login_team(r#"["team-a", " team-b "]"#),
-            Some(ForceLoginTeam::AnyOf(vec![
-                "team-a".into(),
-                "team-b".into()
-            ])),
-        );
-        assert_eq!(
-            parse_force_login_team("[]"),
-            Some(ForceLoginTeam::AnyOf(vec![])),
-        );
-        assert_eq!(
-            parse_force_login_team(r#"["team-a", "team-b"#),
-            Some(ForceLoginTeam::AnyOf(vec![])),
-        );
-        assert_eq!(parse_force_login_team(""), None);
-        assert_eq!(parse_force_login_team("   "), None);
-    }
-    /// Precedence by tier: requirements > env > user/managed config.
-    #[test]
-    fn resolve_force_login_team_precedence() {
-        let req = || Some(ForceLoginTeam::Single("req-team".into()));
-        let env = || Some(ForceLoginTeam::Single("env-team".into()));
-        let cfg = || Some(ForceLoginTeam::Single("cfg-team".into()));
-        assert_eq!(resolve_force_login_team(req(), env(), cfg()), req());
-        assert_eq!(resolve_force_login_team(req(), None, cfg()), req());
-        assert_eq!(resolve_force_login_team(req(), env(), None), req());
-        assert_eq!(resolve_force_login_team(None, env(), cfg()), env());
-        assert_eq!(resolve_force_login_team(None, env(), None), env());
-        assert_eq!(resolve_force_login_team(None, None, cfg()), cfg());
-        assert_eq!(resolve_force_login_team(None, None, None), None);
-    }
-    /// Requirements extraction from the `[grok_com_config]` key and its `[auth]`
-    /// alias. A present but malformed value fails closed (empty any-of), never
-    /// `None`; an absent field is `None`.
-    #[test]
-    fn force_login_team_from_requirements_value_extracts_and_fails_closed() {
-        fn pin(toml_str: &str) -> Option<ForceLoginTeam> {
-            force_login_team_from_requirements_value(&toml::from_str(toml_str).expect("parse"))
-        }
-        assert_eq!(
-            pin("[grok_com_config]\nforce_login_team_uuid = \"team-a\"\n"),
-            Some(ForceLoginTeam::Single("team-a".into())),
-        );
-        assert_eq!(
-            pin("[auth]\nforce_login_team_uuid = [\"team-a\", \"team-b\"]\n"),
-            Some(ForceLoginTeam::AnyOf(vec![
-                "team-a".into(),
-                "team-b".into()
-            ])),
-        );
-        assert_eq!(
-            pin("[grok_com_config]\nforce_login_team_uuid = 123\n"),
-            Some(ForceLoginTeam::AnyOf(vec![])),
-        );
-        assert_eq!(pin("[grok_com_config]\n"), None);
-        assert_eq!(pin(""), None);
     }
 }
