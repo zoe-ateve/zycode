@@ -509,6 +509,17 @@ fn signal_number(_status: std::process::ExitStatus) -> Option<i32> {
     None
 }
 
+/// Kills the tree of a command when it is dropped while it holds the killer: see `run`.
+struct KillOnDrop<'a>(Option<&'a ProcessTreeKiller>);
+
+impl Drop for KillOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(killer) = self.0.take() {
+            killer.kill();
+        }
+    }
+}
+
 enum Ending {
     Exited(Option<i32>),
     Aborted,
@@ -615,7 +626,13 @@ impl BashTool {
         #[cfg(windows)]
         cmd.creation_flags(crate::process::CREATE_NO_WINDOW);
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        let killer = ProcessTreeKiller::new(&child);
+        // On Windows the tree is in a job that ends its processes when the job's last handle
+        // closes, so the tree ends when this process ends, also by `TerminateProcess` (W4).
+        let killer = ProcessTreeKiller::new_kill_on_close(&child);
+        // When this future is dropped before the command ends (its turn's task is dropped, as
+        // when `zypi` with pi-rust in its own process goes away), the tree is killed: no task
+        // will run the kill below, and a dropped `Child` keeps running.
+        let mut unfinished = KillOnDrop(Some(&killer));
         // Drop the parent's copies of the write end (held by `cmd`), so the pipe ends with the
         // children.
         drop(cmd);
@@ -684,7 +701,11 @@ impl BashTool {
             }
         };
         let exit_code = match ending {
-            Ending::Exited(code) => code,
+            Ending::Exited(code) => {
+                // What the command started in the background stays when the call ends.
+                killer.keep_on_close();
+                code
+            }
             _ => {
                 killer.kill();
                 let _ = child.kill().await;
@@ -692,6 +713,7 @@ impl BashTool {
                 None
             }
         };
+        unfinished.0 = None;
         // Read what the pipe still holds; a detached child may never close it.
         let _ = tokio::time::timeout(DRAIN_GRACE, pump).await;
 
@@ -936,6 +958,43 @@ mod tests {
         assert_eq!(e, "Command aborted");
     }
 
+    /// A call whose future is dropped while its command runs kills the command's tree: no task
+    /// is left to kill it (W4: `zypi` with pi-rust in its own process).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_call_kills_its_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tool(dir.path());
+        let pidfile = dir.path().join("pid");
+        let command = format!("echo $$ > {}; exec sleep 30", pidfile.display());
+        let call = t.execute(
+            "1",
+            json!({"command": command}),
+            CancellationToken::new(),
+            noop(),
+        );
+        // Run the call until the command has written its pid, then drop it.
+        let pid = tokio::select! {
+            _ = call => panic!("the command ended"),
+            pid = async {
+                loop {
+                    if let Ok(text) = std::fs::read_to_string(&pidfile)
+                        && let Ok(pid) = text.trim().parse::<i32>()
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => pid,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // `kill(pid, 0)` fails once the process is gone (and reaped by tokio's orphan reaper).
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the command still runs");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[test]
     fn legacy_wsl_bash_reads_the_command_from_stdin() {
         for (path, legacy) in [
@@ -1016,11 +1075,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.ends_with("Command timed out after 1.5 seconds"), "{e}");
-        let tick = dir.path().join("tick.txt");
+        // Git Bash's `mv` on Windows can remove tick.txt before it renames tick.tmp: a kill
+        // between the two leaves only tick.tmp, with the last count.
+        let read_tick = || {
+            std::fs::read_to_string(dir.path().join("tick.txt"))
+                .or_else(|_| std::fs::read_to_string(dir.path().join("tick.tmp")))
+                .unwrap()
+        };
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let first = std::fs::read_to_string(&tick).unwrap();
+        let first = read_tick();
         tokio::time::sleep(Duration::from_millis(800)).await;
-        let second = std::fs::read_to_string(&tick).unwrap();
+        let second = read_tick();
         assert!(!first.trim().is_empty());
         assert_eq!(first, second, "the background loop still runs");
     }
