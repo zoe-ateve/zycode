@@ -185,11 +185,23 @@ jobs:
         with:
           name: vsix-linux-x64
           path: vsix
+      - name: Install
+        if: steps.has.outputs.linux_x64 == 'true'
+        run: npm ci
+        working-directory: vscode
+      # The smoke test compares the agent in the VSIX with the pin (agent-assets.json). With
+      # `agent_tag`, the job `package` pinned the agent of that release before it packaged, so pin
+      # it here too; without this step the test compares it with the older pin of the repository.
+      - name: Pin the agent of ${{ inputs.agent_tag }}
+        if: steps.has.outputs.linux_x64 == 'true' && github.event_name == 'workflow_dispatch' && inputs.agent_tag != ''
+        run: npm run pin-agent -- "$AGENT_TAG"
+        working-directory: vscode
+        env:
+          AGENT_TAG: ${{ inputs.agent_tag }}
+          GH_TOKEN: ${{ github.token }}
       - name: Smoke test
         if: steps.has.outputs.linux_x64 == 'true'
-        run: |
-          npm ci
-          node scripts/smoke-vsix.mjs ../vsix/*.vsix
+        run: node scripts/smoke-vsix.mjs ../vsix/*.vsix
         working-directory: vscode
 
   publish:

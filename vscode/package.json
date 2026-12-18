@@ -19,7 +19,7 @@
   "bugs": {
     "url": "https://github.com/zy1233/zycode/issues"
   },
-  "zycodeAgentVersion": "1.6.0",
+  "zycodeAgentVersion": "1.7.0",
   "engines": {
     "vscode": "^1.90.0"
   },
