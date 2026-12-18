@@ -2,6 +2,7 @@
 
 Provides:
   - ``workflow`` tool for multi-agent orchestration via Python scripts
+  - ``task`` tool: one job for one sub-agent, one answer back
   - ``/workflows`` command for listing and managing runs
   - 5 built-in workflow patterns: deep-research, adversarial-review,
     code-review, multi-perspective, codebase-audit
@@ -24,6 +25,7 @@ from pi_dynamic_workflows.builtin_workflows import (
     resolve_builtin_workflow as resolve_builtin_workflow,
 )
 from pi_dynamic_workflows.runtime import UnavailableSubagentExecutor
+from pi_dynamic_workflows.task_tool import create_task_tool
 from pi_dynamic_workflows.workflow_tool import create_workflow_tool
 
 if TYPE_CHECKING:
@@ -194,6 +196,18 @@ def _register_saved_workflows(pi: ExtensionAPI) -> None:
             )
 
 
+def _agent_definitions(pi: ExtensionAPI, trusted: bool) -> dict[str, Any]:
+    """The sub-agent definitions of ``task``: built-in, the user's, and (trusted only) the
+    project's. A failure leaves the built-in ones."""
+    from pi_dynamic_workflows.agents import BUILTIN_AGENTS, load_agent_definitions
+
+    try:
+        return dict(load_agent_definitions(pi.cwd, pi_home=pi.home, include_project=trusted))
+    except Exception:
+        logger.warning("Sub-agent definitions could not be loaded; only the built-in ones")
+        return dict(BUILTIN_AGENTS)
+
+
 def activate(pi: ExtensionAPI) -> None:
     """Extension entry point — called by the ExtensionLoader."""
     executor, manager, reason = _build_executor(pi)
@@ -202,13 +216,22 @@ def activate(pi: ExtensionAPI) -> None:
         # workflows against canned answers.
         executor = UnavailableSubagentExecutor(reason or "unknown reason")
 
+    trusted = _project_trusted(pi)
     pi.register_tool(
         create_workflow_tool(
             executor=executor,
             cwd=pi.cwd,
             manager=manager,
             home=pi.home,
-            project_trusted=_project_trusted(pi),
+            project_trusted=trusted,
+        )
+    )
+    pi.register_tool(
+        create_task_tool(
+            executor,
+            cwd=pi.cwd,
+            project_trusted=trusted,
+            definitions=_agent_definitions(pi, trusted),
         )
     )
 

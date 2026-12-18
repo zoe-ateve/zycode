@@ -9,6 +9,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from pi_dynamic_workflows.model_routing import resolve_tier
@@ -62,6 +63,63 @@ def _extract_text(message: Any) -> str:
             if isinstance(block, dict) and block.get("type") == "text"
         )
     return ""
+
+
+_USAGE_FIELDS = ("input", "output", "cacheRead", "cacheWrite", "totalTokens", "reasoningTokens")
+
+
+class _UsageTotal:
+    """The usage of one sub-agent run: the sum over its assistant messages.
+
+    The final assistant message alone (what ``harness.prompt()`` returns) holds only the
+    last turn. A run with tool calls has one assistant message per turn, and each one was
+    billed. Each message's own ``usage`` is already final (invariant 6 is per message), so
+    the messages are added up. A run that times out or fails keeps what its finished
+    messages used.
+    """
+
+    def __init__(self) -> None:
+        self.fields = dict.fromkeys(_USAGE_FIELDS, 0)
+        self.cost_total = 0.0
+        self.messages = 0
+
+    def listener(self, event: Any, _signal: Any = None) -> None:
+        if getattr(event, "type", None) != "message_end":
+            return
+        message = getattr(event, "message", None)
+        if getattr(message, "role", None) != "assistant":
+            return
+        usage = getattr(message, "usage", None)
+        if usage is None:
+            return
+        self.messages += 1
+        for name in _USAGE_FIELDS:
+            self.fields[name] += int(getattr(usage, name, 0) or 0)
+        cost = getattr(usage, "cost", None)
+        self.cost_total += float(getattr(cost, "total", 0) or 0)
+
+    @property
+    def tokens_used(self) -> int:
+        return self.fields["input"] + self.fields["output"]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {**self.fields, "costTotal": self.cost_total}
+
+
+def _tool_start_listener(callback: Callable[[str, Any], None]) -> Callable[..., None]:
+    def listener(event: Any, _signal: Any = None) -> None:
+        if getattr(event, "type", None) != "tool_execution_start":
+            return
+        try:
+            callback(str(getattr(event, "tool_name", "")), getattr(event, "args", None))
+        except Exception:
+            logger.warning("on_tool_start callback failed", exc_info=True)
+
+    return listener
+
+
+def _model_name(model: Any) -> str:
+    return f"{getattr(model, 'provider', '')}/{getattr(model, 'model_id', '')}"
 
 
 class HarnessSubagentExecutor(SubagentExecutor):
@@ -119,6 +177,17 @@ class HarnessSubagentExecutor(SubagentExecutor):
         derived._worktree_manager = worktree_manager
         return derived
 
+    @property
+    def parent_provider(self) -> str | None:
+        """The provider of the session's model, which a sub-agent's model may share."""
+        provider = getattr(self._parent_model, "provider", None)
+        return str(provider) if provider is not None else None
+
+    @property
+    def gated(self) -> bool:
+        """Whether each tool call of a sub-agent goes through the session's gate."""
+        return self._tool_call_gate is not None
+
     def _tool_call_hook(self, cwd: str, label: str | None, run_id: str) -> Any:
         """A ``tool_call`` hook that puts one sub-agent run's calls through the gate.
 
@@ -162,7 +231,18 @@ class HarnessSubagentExecutor(SubagentExecutor):
         timeout_ms: float | None = None,
         schema: dict[str, Any] | None = None,
         cwd: str | None = None,
+        tools: Sequence[str] | None = None,
+        system_prompt: str | None = None,
+        on_tool_start: Callable[[str, Any], None] | None = None,
     ) -> AgentResult:
+        """Run one sub-agent to the end of its prompt.
+
+        *tools* keeps only the coding tools of these names (a name that is not one of them is
+        ignored: the list can only remove tools). *system_prompt* replaces the default system
+        prompt of the sub-agent's harness. *on_tool_start* is called with the name and the
+        arguments of each tool call of the sub-agent, as it starts; an error in it is logged
+        and does not stop the run.
+        """
         start = time.monotonic()
         effective_model = self._resolve_model(tier, model)
         # Whoever calls this (the runtime does its own check first), the directory a
@@ -195,6 +275,9 @@ class HarnessSubagentExecutor(SubagentExecutor):
                 timeout_ms=timeout_ms,
                 schema=schema,
                 start=start,
+                tools=tools,
+                system_prompt=system_prompt,
+                on_tool_start=on_tool_start,
             )
         finally:
             # The worktree this call created goes with the call, whatever ended it: an
@@ -214,6 +297,9 @@ class HarnessSubagentExecutor(SubagentExecutor):
         timeout_ms: float | None,
         schema: dict[str, Any] | None,
         start: float,
+        tools: Sequence[str] | None = None,
+        system_prompt: str | None = None,
+        on_tool_start: Callable[[str, Any], None] | None = None,
     ) -> AgentResult:
         """One sub-agent run in *effective_cwd* (the worktree, when *wt_path* is set)."""
         from pi_agent_core.coding_tools import create_all_tools, create_bash_tool
@@ -234,7 +320,9 @@ class HarnessSubagentExecutor(SubagentExecutor):
                 return limits_for_call(f"{run_id}:{tool_call_id}")
 
             tools_by_name["bash"] = create_bash_tool(effective_cwd, limits_for_call=limits_for_run)
-        tools = list(tools_by_name.values())
+        if tools is not None:
+            allowed = set(tools)
+            tools_by_name = {name: t for name, t in tools_by_name.items() if name in allowed}
 
         harness = AgentHarness(
             session=session,
@@ -242,8 +330,14 @@ class HarnessSubagentExecutor(SubagentExecutor):
             stream_fn=self._stream_fn,
             get_api_key=self._get_api_key,
             env=env,
-            tools=tools,
+            tools=list(tools_by_name.values()),
+            system_prompt=system_prompt,
         )
+        total = _UsageTotal()
+        harness.subscribe(total.listener)
+        if on_tool_start is not None:
+            harness.subscribe(_tool_start_listener(on_tool_start))
+        model_name = _model_name(effective_model)
         if self._tool_call_gate is not None:
             harness.on("tool_call", self._tool_call_hook(effective_cwd, label, run_id))
             # The gate judges a call by the files as they are when it is asked. In parallel
@@ -270,19 +364,27 @@ class HarnessSubagentExecutor(SubagentExecutor):
                     # it waits here must still get through.
                     await asyncio.gather(task, return_exceptions=True)
                     elapsed = (time.monotonic() - start) * 1000
-                    return AgentResult(error="timeout", duration_ms=elapsed)
+                    return AgentResult(
+                        error="timeout",
+                        duration_ms=elapsed,
+                        tokens_used=total.tokens_used,
+                        usage=total.as_dict(),
+                        model=model_name,
+                    )
                 assistant = task.result()
             else:
                 assistant = await harness.prompt(prompt_text)
         except Exception as exc:
             logger.warning("Subagent failed: %s", exc, exc_info=True)
-            return AgentResult(error=str(exc), duration_ms=(time.monotonic() - start) * 1000)
+            return AgentResult(
+                error=str(exc),
+                duration_ms=(time.monotonic() - start) * 1000,
+                tokens_used=total.tokens_used,
+                usage=total.as_dict(),
+                model=model_name,
+            )
 
         text = _extract_text(assistant)
-        usage = getattr(assistant, "usage", None)
-        tokens = 0
-        if usage:
-            tokens = (getattr(usage, "input", 0) or 0) + (getattr(usage, "output", 0) or 0)
 
         structured = None
         if schema and text:
@@ -302,8 +404,10 @@ class HarnessSubagentExecutor(SubagentExecutor):
         return AgentResult(
             text=text,
             structured=structured,
-            tokens_used=tokens,
+            tokens_used=total.tokens_used,
             duration_ms=(time.monotonic() - start) * 1000,
+            usage=total.as_dict(),
+            model=model_name,
         )
 
     async def _remove_worktree(self, wt_path: str) -> None:
