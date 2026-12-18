@@ -1528,6 +1528,15 @@ fn usage_home(url: &str, window: Option<u64>) -> tempfile::TempDir {
     home
 }
 
+/// The description of the built-in skill `correction-to-check` (rule U2).
+fn correction_to_check_description() -> String {
+    let (_, text) = zycode_acp::system_prompt::BUILTIN_SKILLS[0];
+    text.lines()
+        .find_map(|line| line.strip_prefix("description: "))
+        .unwrap()
+        .to_string()
+}
+
 /// `usage_update` after each turn and after a load, `usage` in the prompt's response, the
 /// skills as commands, and a `/skill:` prompt that runs the skill and reads back as typed
 /// (`context_usage.py`, `_advertise_commands`, `_expand_skill_command`).
@@ -1571,6 +1580,8 @@ async fn usage_skills_and_commands_reach_the_client() {
                 {"name": "web_search", "description": "Search the web for real-time information",
                  "input": {"hint": "<args>"}},
                 {"name": "fetch_url", "description": "Fetch and read the contents of a URL",
+                 "input": {"hint": "<args>"}},
+                {"name": "skill:correction-to-check", "description": correction_to_check_description(),
                  "input": {"hint": "<args>"}},
                 {"name": "skill:demo", "description": "A demo skill", "input": {"hint": "<args>"}},
                 {"name": "compact", "description": "Summarize older conversation turns to free context space",
@@ -1676,9 +1687,16 @@ async fn the_context_breakdown_reaches_the_client() {
             .cloned()
             .unwrap()
     };
-    assert_eq!(part(result, "skills")["count"], json!(1));
+    // The demo skill and the built-in `correction-to-check`.
+    assert_eq!(part(result, "skills")["count"], json!(2));
     assert_eq!(part(result, "context_files")["count"], json!(1));
     assert!(part(result, "tool_definitions")["count"].as_u64().unwrap() >= 7);
+    // Rule U3: the file with its size; 7 bytes is far below the default limit.
+    let files = result["contextFiles"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0]["path"].as_str().unwrap().ends_with("AGENTS.md"));
+    assert_eq!(files[0]["bytes"], json!(7));
+    assert!(result.get("contextFilesHint").is_none());
 
     prompt(&mut client, &session, "q").await;
     let after = client
@@ -2342,6 +2360,7 @@ async fn a_side_question_is_answered_while_a_turn_runs_and_is_not_written() {
             "goal",
             "web_search",
             "fetch_url",
+            "skill:correction-to-check",
             "btw",
             "compact"
         ]
@@ -2954,6 +2973,66 @@ async fn the_model_step_puts_the_call_to_the_user_when_the_model_asks_or_cannot_
         assert_eq!(records[0]["outcome"], "ask");
         assert_eq!(records[0]["rule_id"], rule_id);
         assert_eq!(records[0]["by"], by);
+        assert_eq!(client.close().await, 0);
+    }
+}
+
+/// Rule U1: after a `write` in a trusted project, a `[post_edit_checks]` command whose glob
+/// matches runs, and its failure reaches the model in the tool result; in an untrusted
+/// project nothing runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_post_edit_check_failure_reaches_the_model_only_in_a_trusted_project() {
+    for trust in ["always", "never"] {
+        let args = json!({"path": "a.py", "content": "x = 1\n"}).to_string();
+        let write = sse(&[
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_w", "function": {"name": "write", "arguments": args}}]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        ]);
+        let (url, requests) = fake_model(vec![write, text_reply("done")]).await;
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("agent.toml"),
+            format!(
+                "permission = \"always-approve\"\n[model]\nprovider = \"openai\"\nid = \"fake-model\"\nbase_url = \"{url}\"\napi_key_env = \"FAKE_KEY\"\n[git]\nenabled = false\n[extensions]\ndefault_project_trust = \"{trust}\"\n[post_edit_checks]\nenabled = true\n[[post_edit_checks.commands]]\nfiles = \"*.py\"\ncommand = \"echo lint says no {{file}}; exit 1\"\n"
+            ),
+        )
+        .unwrap();
+        let work = home.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let mut client = Client::spawn(home.path(), json!({"outcome": "cancelled"}));
+        client
+            .call("initialize", json!({"protocolVersion": 1}))
+            .await;
+        let new = client
+            .call("session/new", json!({"cwd": work, "mcpServers": []}))
+            .await;
+        let session = new["result"]["sessionId"].as_str().unwrap().to_string();
+        let answer = prompt(&mut client, &session, "write it").await;
+        assert_eq!(answer["result"]["stopReason"], "end_turn");
+        let seen = requests.lock().unwrap().clone();
+        let tool = seen[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .cloned()
+            .unwrap();
+        let text = tool["content"].as_str().unwrap_or_default().to_string();
+        assert!(
+            text.starts_with("Successfully wrote 6 bytes to a.py"),
+            "{text}"
+        );
+        if trust == "always" {
+            assert!(
+                text.contains("Post-edit check failed: echo lint says no 'a.py'; exit 1"),
+                "{text}"
+            );
+            assert!(text.contains("lint says no a.py"), "{text}");
+            assert!(text.ends_with("Command exited with code 1"), "{text}");
+        } else {
+            assert!(!text.contains("Post-edit check"), "{text}");
+        }
         assert_eq!(client.close().await, 0);
     }
 }

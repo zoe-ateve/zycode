@@ -19,6 +19,10 @@ use crate::trust::{
 /// calls that do not wait for each other go out in one response.
 const PARALLEL_TOOL_CALLS_GUIDELINE: &str = "You can call more than one tool in a response. When tool calls do not depend on each other (for example, reading several files, or searches and commands that do not need each other's results), make all of them in the same response instead of one per turn";
 
+/// Zycode rule U4, not in `pi` (`VERIFIED_CLAIMS_GUIDELINE` in `system_prompt.py`): a report
+/// says "verified" only for what was really run.
+const VERIFIED_CLAIMS_GUIDELINE: &str = "When you report your work, say that something is verified, tested or passing only if you ran the command that shows it in this session, and name what you did not verify";
+
 const CONTEXT_FILENAMES: [&str; 5] = [
     "AGENTS.override.md",
     "AGENTS.md",
@@ -218,7 +222,7 @@ fn prompt_setting(
 }
 
 /// `load_system_prompt_options` without the `<git_status>` block, and the skills of
-/// `load_session_resources` (no built-in skills: pi-rust ships none). `trusted`: whether the
+/// `load_session_resources`. `trusted`: whether the
 /// project's own prompt files and project-relative skill folders may be used (Invariant 9;
 /// `AGENTS.md` and `CLAUDE.md` count whatever the trust, as upstream). It reads files: run it
 /// off the async threads. An error names a prompt file that is there and cannot be read.
@@ -272,16 +276,59 @@ pub fn load_prompt_files(
     })
 }
 
-/// The skills of `load_session_resources`: the `[skills]` folders (one relative to the
-/// project only when it is trusted), one skill per name (the last found wins), by name.
+/// The built-in skills of pi-rust: the folder name and the `SKILL.md` text. Each is a copy
+/// of the skill of pi-python (`packages/pi-agent-cli/pi_agent_cli/builtin_skills/`), and a
+/// test keeps the two the same. `skill-creator` is not here: it tells how to install skills
+/// for pi-python.
+pub const BUILTIN_SKILLS: &[(&str, &str)] = &[(
+    "correction-to-check",
+    include_str!("../builtin_skills/correction-to-check/SKILL.md"),
+)];
+
+/// The folders of the built-in skills, under `<home>/builtin-skills/` (the model reads a
+/// skill with the `read` tool, so each needs a file). A file is written again only when its
+/// text is not the one of this build. A skill whose file cannot be written is left out.
+fn builtin_skill_paths(home: &Path) -> Vec<String> {
+    if home.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let root = home.join("builtin-skills");
+    BUILTIN_SKILLS
+        .iter()
+        .filter_map(|(name, text)| {
+            let dir = root.join(name);
+            let file = dir.join("SKILL.md");
+            let current = std::fs::read(&file).is_ok_and(|bytes| bytes == text.as_bytes());
+            if !current {
+                let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, text));
+                if let Err(error) = written {
+                    tracing::warn!(%error, path = %file.display(), "a built-in skill could not be written");
+                    return None;
+                }
+            }
+            Some(posix_path(&dir))
+        })
+        .collect()
+}
+
+/// The skills of `load_session_resources`: the built-in skills (when `[skills]
+/// include_builtin` is on), then the `[skills]` folders (one relative to the project only
+/// when it is trusted), one skill per name (the last found wins, so a configured skill
+/// replaces a built-in one), by name.
 pub fn load_session_skills(cwd: &Path, config: &AgentConfig, trusted: bool) -> Vec<Skill> {
     let cwd = realpath(cwd);
-    let paths: Vec<String> = config
-        .skills_dirs
-        .iter()
-        .filter(|item| trusted || !is_project_relative_path(item))
-        .map(|item| posix_path(&expand_config_path(item, &cwd)))
-        .collect();
+    let mut paths: Vec<String> = if config.include_builtin_skills {
+        builtin_skill_paths(&config.home)
+    } else {
+        Vec::new()
+    };
+    paths.extend(
+        config
+            .skills_dirs
+            .iter()
+            .filter(|item| trusted || !is_project_relative_path(item))
+            .map(|item| posix_path(&expand_config_path(item, &cwd))),
+    );
     if paths.is_empty() {
         return Vec::new();
     }
@@ -400,6 +447,7 @@ fn build_coding_prompt(cwd: &Path, tools: &[&str], options: &PromptOptions) -> S
     }
     add("Be concise in your responses");
     add("Show file paths clearly when working with files");
+    add(VERIFIED_CLAIMS_GUIDELINE);
     let guidelines = guidelines
         .iter()
         .map(|g| format!("- {g}"))
@@ -493,7 +541,9 @@ mod tests {
         write(
             &home_root,
             "agent.toml",
-            &format!("[skills]\npaths = [\"skills\", \"{mine}\"]\n[git]\nenabled = false\n"),
+            &format!(
+                "[skills]\npaths = [\"skills\", \"{mine}\"]\ninclude_builtin = false\n[git]\nenabled = false\n"
+            ),
         );
         let config = crate::config::load_config(&home_root);
         let tools = ["read", "bash", "edit", "write", "grep", "find", "ls"];
@@ -637,7 +687,7 @@ mod tests {
             home.path(),
             "agent.toml",
             &format!(
-                "[prompt]\ncustom_system_prompt = \"from the setting\"\nappend_system_prompt_file = \"{file}\"\nno_context_files = true\n"
+                "[prompt]\ncustom_system_prompt = \"from the setting\"\nappend_system_prompt_file = \"{file}\"\nno_context_files = true\n[skills]\ninclude_builtin = false\n"
             ),
         );
         let config = crate::config::load_config(home.path());
@@ -650,6 +700,81 @@ mod tests {
             prompt,
             format!("from the setting\n\nappended\nCurrent working directory: {cwd}")
         );
+    }
+
+    #[test]
+    fn the_built_in_skill_is_the_one_pi_python_ships() {
+        let python = include_str!(
+            "../../../packages/pi-agent-cli/pi_agent_cli/builtin_skills/correction-to-check/SKILL.md"
+        );
+        let names: Vec<&str> = BUILTIN_SKILLS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["correction-to-check"]);
+        // `lines()` also takes the CRLF of a Windows checkout.
+        assert!(BUILTIN_SKILLS[0].1.lines().eq(python.lines()));
+    }
+
+    #[test]
+    fn built_in_skills_load_first_and_a_configured_skill_replaces_them() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let config = crate::config::load_config(home.path());
+        assert!(config.include_builtin_skills);
+
+        let skills = load_session_skills(project.path(), &config, false);
+        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["correction-to-check"]);
+        let file = home
+            .path()
+            .join("builtin-skills")
+            .join("correction-to-check")
+            .join("SKILL.md");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), BUILTIN_SKILLS[0].1);
+        assert!(
+            skills[0]
+                .file_path
+                .ends_with("/correction-to-check/SKILL.md")
+        );
+        assert!(skills[0].content.contains("Should I add this check?"));
+        let prompt = build_system_prompt(
+            project.path(),
+            &["read"],
+            &PromptOptions {
+                skills: skills.clone(),
+                ..PromptOptions::default()
+            },
+        );
+        assert!(prompt.contains("<name>correction-to-check</name>"));
+
+        // A changed file is written again with the text of this build.
+        std::fs::write(&file, "old text").unwrap();
+        load_session_skills(project.path(), &config, false);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), BUILTIN_SKILLS[0].1);
+
+        // A configured skill with the same name replaces the built-in one.
+        write(
+            home.path(),
+            "mine/correction-to-check/SKILL.md",
+            "---\nname: correction-to-check\ndescription: Mine\n---\nMy body\n",
+        );
+        let mine = posix_path(&home.path().join("mine"));
+        write(
+            home.path(),
+            "agent.toml",
+            &format!("[skills]\npaths = [\"{mine}\"]\n"),
+        );
+        let config = crate::config::load_config(home.path());
+        let skills = load_session_skills(project.path(), &config, false);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].description, "Mine");
+
+        // `include_builtin = false` leaves them out.
+        write(
+            home.path(),
+            "agent.toml",
+            "[skills]\ninclude_builtin = false\n",
+        );
+        let config = crate::config::load_config(home.path());
+        assert!(load_session_skills(project.path(), &config, false).is_empty());
     }
 
     #[test]
@@ -671,5 +796,21 @@ mod tests {
         );
         let line = format!("- {PARALLEL_TOOL_CALLS_GUIDELINE}");
         assert!(python.lines().any(|l| l == line));
+        let line = format!("- {VERIFIED_CLAIMS_GUIDELINE}");
+        assert!(python.lines().any(|l| l == line));
+    }
+
+    /// Rule U4: the line comes last, with or without tools.
+    #[test]
+    fn prompt_asks_to_claim_verified_only_for_commands_that_ran() {
+        let cwd = Path::new("/work");
+        let line = format!(
+            "- Show file paths clearly when working with files\n- {VERIFIED_CLAIMS_GUIDELINE}\n"
+        );
+        for tools in [&["read", "bash"][..], &[][..]] {
+            let prompt = build_system_prompt(cwd, tools, &PromptOptions::default());
+            assert_eq!(prompt.matches(VERIFIED_CLAIMS_GUIDELINE).count(), 1);
+            assert!(prompt.contains(&line), "{prompt}");
+        }
     }
 }

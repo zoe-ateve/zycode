@@ -34,9 +34,9 @@ use crate::btw::{
 };
 use crate::config::{AgentConfig, MOCK_PROVIDER, PermissionMode, compaction_settings, load_config};
 use crate::context_usage::{
-    CONTEXT_BREAKDOWN_METHOD, CountOptions, context_breakdown_result, context_texts, count_context,
-    estimated_context_tokens, prompt_usage, stored_context_tokens, turn_context_tokens,
-    usage_update,
+    CONTEXT_BREAKDOWN_METHOD, CountOptions, add_context_files, context_breakdown_result,
+    context_texts, count_context, estimated_context_tokens, prompt_usage, stored_context_tokens,
+    turn_context_tokens, usage_update,
 };
 use crate::git_context::{budget, format_git_status, snapshot_git_context};
 use crate::projection::{Projector, project_replay, tool_kind};
@@ -2175,14 +2175,20 @@ impl Agent {
             },
         )
         .await;
-        Ok(context_breakdown_result(
+        let mut result = context_breakdown_result(
             &id,
             &counted.parts,
             used,
             size,
             Some(&counted.methods),
             Some(&counted.counter),
-        ))
+        );
+        add_context_files(
+            &mut result,
+            &system_prompt,
+            self.config().context_files_hint_bytes,
+        );
+        Ok(result)
     }
 
     /// `_cancel_session_btw_tasks`: a closed or deleted session's side chats end.
@@ -3093,6 +3099,39 @@ impl LoopHooks for TurnHooks {
             subagent_cwd: None,
         };
         self.agent.gate_call(&self.state, call, signal).await
+    }
+
+    /// Post-edit checks (rule U1, `make_post_edit_hook` of `pi-python`): after a successful
+    /// `edit` or `write`, the commands of `[post_edit_checks]` whose glob matches the file run
+    /// in the project, only when it is trusted (Invariant 9); a failure is added to the result.
+    async fn after_tool_call(
+        &self,
+        ctx: zycode_core::agent_loop::AfterToolCallContext<'_>,
+        signal: &CancellationToken,
+    ) -> Result<Option<zycode_core::agent_loop::AfterToolCallResult>, String> {
+        if ctx.is_error || !crate::post_edit::EDIT_TOOLS.contains(&ctx.tool_call.name.as_str()) {
+            return Ok(None);
+        }
+        let Some(path) = ctx.args.get("path").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let checks = self.agent.config().post_edit_checks;
+        if path.is_empty() || !checks.active() || !self.state.trust.trusted() {
+            return Ok(None);
+        }
+        let Some(text) =
+            crate::post_edit::run_post_edit_checks(&checks, &self.state.cwd, path, signal).await
+        else {
+            return Ok(None);
+        };
+        let mut content = ctx.result.content.clone();
+        content.push(zycode_core::messages::ContentBlock::text(format!(
+            "\n\n{text}"
+        )));
+        Ok(Some(zycode_core::agent_loop::AfterToolCallResult {
+            content: Some(content),
+            ..Default::default()
+        }))
     }
 }
 

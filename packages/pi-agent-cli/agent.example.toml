@@ -114,8 +114,11 @@ api_key_env = "REAL_LLM_API_KEY" # key for `provider` only; other providers use 
 # api_key_env = "OPENAI_API_KEY"
 
 [skills]
-# Built-in skills bundled with the agent (e.g. `skill-creator`) load by default; configured
-# `paths` override a built-in skill of the same name. Set `false` to disable built-in skills.
+# Built-in skills bundled with the agent (`skill-creator`, and `correction-to-check`, which
+# turns a correction into a proposed lint rule or test and writes it only after you agree)
+# load by default; configured `paths` override a built-in skill of the same name. Set `false`
+# to disable built-in skills. pi-rust ships only `correction-to-check` and writes it to
+# `<home>/builtin-skills/`.
 # include_builtin = true
 # ".pi/skills" is relative to the project, so it loads only for a trusted project (see [extensions]).
 paths = ["~/.zycode/skills", ".pi/skills"]
@@ -141,6 +144,9 @@ paths = ["~/.zycode/skills", ".pi/skills"]
 # custom_system_prompt_file = "~/.zycode/agent/SYSTEM.md"
 # append_system_prompt = "Always run tests after edits."
 # append_system_prompt_file = "~/.zycode/agent/APPEND_SYSTEM.md"
+# /context lists each project instruction file (AGENTS.md, CLAUDE.md) with its size. When they are
+# larger than this together, it suggests moving rules that a tool can check into checks (0 = never):
+# context_files_hint_bytes = 8192
 
 [git]
 # A `git status` snapshot (branch name and the paths of changed and untracked files) is added to
@@ -223,6 +229,23 @@ paths = ["~/.zycode/skills", ".pi/skills"]
 # model = ""                 # id of a [model] or [[models]] entry (empty: current session model)
 # thinking = "off"           # "off" (default, fastest) | "inherit" (match session thinking_level)
 # timeout_seconds = 120      # per-question timeout in seconds (5 to 600)
+
+[post_edit_checks]
+# Commands that run after a successful `edit` or `write` of a file that their glob matches
+# (both engines). A failing command adds its output to the tool result, so the model sees it at
+# once; a passing command adds nothing. `{file}` is the file's path, relative to the project
+# folder and quoted for the shell. The commands run with the `bash` tool's shell in the project
+# folder, so they run only in a trusted project (`trusted_projects`, a saved "yes", or
+# `default_project_trust = "always"` in [extensions]). Off by default.
+# enabled = false
+# timeout_seconds = 60       # per command (1 to 600); a command that takes longer is stopped
+# max_output_bytes = 4096    # the start of a failing command's output that is kept (256 to 65536)
+# [[post_edit_checks.commands]]
+# files = "*.py"             # a glob as in the `find` tool: without `/` it matches the file name
+# command = "ruff check {file}"
+# [[post_edit_checks.commands]]
+# files = "*.rs"
+# command = "rustfmt --check {file}"
 
 [computer_use]
 # Background desktop automation via `cua-driver` (`pi-computer-use-py`).
