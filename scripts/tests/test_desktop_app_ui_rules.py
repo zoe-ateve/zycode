@@ -66,7 +66,7 @@ def test_state_labels_exist_in_both_languages() -> None:
         "states.mode.auto",
         "states.mode.always-approve",
     }
-    for name in ("en", "zh"):
+    for name in ("en", "zh", "ja", "ko", "fr", "es"):
         flat: dict[str, str] = {}
         _flatten("", json.loads((APP / "locales" / f"{name}.json").read_text("utf-8")), flat)
         missing = sorted(wanted - flat.keys())
