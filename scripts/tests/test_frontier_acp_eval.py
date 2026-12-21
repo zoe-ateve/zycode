@@ -88,8 +88,35 @@ def test_each_mode_adds_valid_toml_and_only_its_lines(mod) -> None:
     assert tables["single"]["task"] == {"enabled": False}
     assert "task" not in tables["task"] and "swarm" not in tables["task"]
     assert tables["swarm"]["task"] == {"enabled": False}
-    assert tables["swarm"]["swarm"] == {"enabled": True, "prefer": True}
+    assert tables["swarm"]["swarm"] == {"enabled": True}
+    assert tables["swarm-forced"]["task"] == {"enabled": False}
+    assert "swarm" not in tables["swarm-forced"]
     assert all(table["model"] == tables["task"]["model"] for table in tables.values())
+
+
+def test_the_forced_mode_sends_the_task_with_slash_swarm(mod) -> None:
+    # Pilots of 2026-12-21: two models did not call `swarm` on a hard task by themselves. The
+    # forced mode asks for a swarm as the user does, with `/swarm <job>`.
+    assert set(mod.MODE_COMMAND) == {"swarm-forced"}
+    text = "Fix the bug in parser.py.\n\n<environment_info>\npython 3.12\n</environment_info>"
+    for agent in ("pi-python:swarm-forced", "pi-rust:swarm-forced"):
+        assert mod.with_mode_command(agent, text) == f"/swarm {text}", agent
+    for agent in ("pi-python", "pi-python:single", "pi-python:task", "pi-python:swarm", "pi-rust"):
+        assert mod.with_mode_command(agent, text) == text, (
+            f"{agent}: only the forced mode may change the task text, or the modes differ in "
+            "more than the tools"
+        )
+
+
+def test_the_recorded_sentence_is_the_one_of_the_engines(mod) -> None:
+    from pi_dynamic_workflows.swarm import COMMAND_INSTRUCTION
+
+    assert mod.SWARM_COMMAND_SENTENCE == COMMAND_INSTRUCTION
+
+
+def test_the_forced_mode_is_an_agent_of_each_engine(mod) -> None:
+    assert "pi-python:swarm-forced" in mod.AGENTS and "pi-rust:swarm-forced" in mod.AGENTS
+    assert mod.agent_dir("pi-python:swarm-forced") == "pi-python-swarm-forced"
 
 
 def test_mode_names_make_folders_and_container_names_without_a_colon(mod) -> None:

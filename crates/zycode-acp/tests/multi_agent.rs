@@ -260,10 +260,10 @@ async fn swarm_and_task_follow_the_config() {
     let names = tool_names(&requests.lock().unwrap()[0]);
     assert!(names.contains(&"task".to_string()) && !names.contains(&"swarm".to_string()));
 
-    // The swarm row of the comparison: no `task`, `swarm` on, and the `prefer` line.
+    // The swarm row of the comparison: no `task`, `swarm` in every turn.
     let (_client, _home, requests) = run_prompt(
         vec![text_reply("hello")],
-        "[task]\nenabled = false\n[swarm]\nenabled = true\nprefer = true\n",
+        "[task]\nenabled = false\n[swarm]\nenabled = true\n",
     )
     .await;
     let request = requests.lock().unwrap()[0].clone();
@@ -274,7 +274,136 @@ async fn swarm_and_task_follow_the_config() {
         system.contains("The `swarm` tool runs a job as a team"),
         "{system}"
     );
-    assert!(system.contains("Use the `swarm` tool for any job that needs more than one step"));
+}
+
+/// The text of the last user message of a request to the model.
+fn last_user_text(request: &Value) -> String {
+    let message = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()
+        .clone();
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        content => {
+            let mut parts = Vec::new();
+            collect_strings(content, &mut parts);
+            parts.join("")
+        }
+    }
+}
+
+/// A new session of `work`; every permission question is answered yes.
+async fn session_with(
+    bodies: Vec<String>,
+) -> (Client, String, tempfile::TempDir, Arc<Mutex<Vec<Value>>>) {
+    let (url, requests) = fake_model(bodies).await;
+    let home = tempfile::tempdir().unwrap();
+    agent_toml(home.path(), &url, "ask");
+    let work = home.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let mut client = Client::spawn(
+        home.path(),
+        json!({"outcome": "selected", "optionId": "allow-once"}),
+    );
+    client
+        .call("initialize", json!({"protocolVersion": 1}))
+        .await;
+    let new = client
+        .call("session/new", json!({"cwd": work, "mcpServers": []}))
+        .await;
+    let session = new["result"]["sessionId"].as_str().unwrap().to_string();
+    (client, session, home, requests)
+}
+
+async fn say(client: &mut Client, session: &str, text: &str) {
+    let result = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
+        )
+        .await;
+    assert_eq!(result["result"]["stopReason"], "end_turn", "{text}");
+}
+
+const MODE_LINE: &str = "The user turned on swarm mode for this session.";
+
+#[tokio::test]
+async fn slash_swarm_turns_swarm_mode_on_for_the_session() {
+    // `test_slash_swarm_turns_swarm_mode_on_for_the_session` of `pi-python`: no `[swarm]` table.
+    let (mut client, session, _home, requests) = session_with(vec![
+        text_reply("Hi."),
+        text_reply("Done."),
+        text_reply("Renamed."),
+        text_reply("Nothing else."),
+    ])
+    .await;
+    for text in [
+        "Hello",
+        "/swarm",
+        "/swarm  Add a CLI and its tests.\nKeep the API. ",
+        "Now rename the CLI.",
+        "/swarm off",
+        "What changed?",
+    ] {
+        say(&mut client, &session, text).await;
+    }
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4);
+    let offered: Vec<bool> = requests
+        .iter()
+        .map(|r| tool_names(r).contains(&"swarm".to_string()))
+        .collect();
+    assert_eq!(offered, [false, true, true, false]);
+    let mode: Vec<bool> = requests
+        .iter()
+        .map(|r| r["messages"][0]["content"].to_string().contains(MODE_LINE))
+        .collect();
+    assert_eq!(mode, [false, true, true, false]);
+    assert_eq!(
+        last_user_text(&requests[1]),
+        "Use the `swarm` tool for this job. Give it a board of tasks that workers can do at the same time, and a verify command for the whole job.\n\nAdd a CLI and its tests.\nKeep the API."
+    );
+    assert_eq!(last_user_text(&requests[2]), "Now rename the CLI.");
+    let chunks: Vec<String> = client
+        .updates("agent_message_chunk")
+        .iter()
+        .map(|u| u["content"]["text"].as_str().unwrap_or("").to_string())
+        .collect();
+    let count = |start: &str| chunks.iter().filter(|t| t.starts_with(start)).count();
+    assert_eq!(
+        count("Usage: /swarm <job> | /swarm on | /swarm off"),
+        1,
+        "{chunks:?}"
+    );
+    assert!(chunks.iter().any(|t| t.ends_with("Swarm mode is off.")));
+    // The cost is said when the mode turns on.
+    assert_eq!(count("Swarm mode is on for this session."), 1, "{chunks:?}");
+    assert_eq!(count("Swarm mode is off. The agent works alone again."), 1);
+}
+
+#[tokio::test]
+async fn swarm_on_needs_no_job_and_off_ends_the_mode() {
+    let (mut client, session, _home, requests) =
+        session_with(vec![text_reply("A."), text_reply("B.")]).await;
+    for text in ["/swarm ON", "Build it.", "/swarm off", "Again."] {
+        say(&mut client, &session, text).await;
+    }
+    let requests = requests.lock().unwrap().clone();
+    let offered: Vec<bool> = requests
+        .iter()
+        .map(|r| tool_names(r).contains(&"swarm".to_string()))
+        .collect();
+    assert_eq!(offered, [true, false]);
+    assert_eq!(last_user_text(&requests[0]), "Build it.");
+    assert!(
+        !requests[1]["messages"][0]["content"]
+            .to_string()
+            .contains("The `swarm` tool runs a job as a team")
+    );
 }
 
 #[tokio::test]

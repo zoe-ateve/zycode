@@ -33,7 +33,6 @@ def test_defaults_swarm_off_task_on(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         "workers": 3,
         "rounds": 2,
         "timeout_seconds": 900.0,
-        "prefer": False,
     }
     assert config.task.enabled is True
 
@@ -41,7 +40,7 @@ def test_defaults_swarm_off_task_on(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 def test_a_full_swarm_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     extra = (
         "\n[swarm]\nenabled = true\nworkers = 5\nrounds = 0\ntimeout_seconds = 60\n"
-        "prefer = true\n\n[task]\nenabled = false\n"
+        "\n[task]\nenabled = false\n"
     )
     config = _load(tmp_path, monkeypatch, extra)
     assert config.swarm.to_dict() == {
@@ -49,7 +48,6 @@ def test_a_full_swarm_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         "workers": 5,
         "rounds": 0,
         "timeout_seconds": 60.0,
-        "prefer": True,
     }
     assert config.swarm.notes == ()
     assert config.task.enabled is False
@@ -68,7 +66,6 @@ def test_bad_values_keep_defaults_with_notes(
         "workers": 3,
         "rounds": 2,
         "timeout_seconds": 900.0,
-        "prefer": False,
     }
     assert len(config.swarm.notes) == 5
     assert config.task.enabled is True
@@ -105,6 +102,50 @@ async def test_the_default_session_has_task_and_no_swarm(
 async def test_the_swarm_row_of_the_comparison(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    extra = "\n[task]\nenabled = false\n\n[swarm]\nenabled = true\nprefer = true\n"
+    extra = "\n[task]\nenabled = false\n\n[swarm]\nenabled = true\n"
     tools = await _tools(tmp_path, monkeypatch, extra)
     assert "swarm" in tools and "task" not in tools
+
+
+def test_prefer_was_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``prefer`` asked the model to call ``swarm`` by itself; two models did not (design
+    record section 6.2). The user now turns swarm mode on with ``/swarm``."""
+    config = _load(tmp_path, monkeypatch, "\n[swarm]\nprefer = true\n")
+    assert "prefer" not in config.swarm.to_dict()
+    assert len(config.swarm.notes) == 1
+    assert "/swarm on or /swarm <job>" in config.swarm.notes[0]
+
+
+async def test_slash_swarm_turns_swarm_mode_on_for_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no ``[swarm]`` table, ``/swarm <job>`` gives the model the tool and the sentence that
+    asks for it; later turns keep the tool and the mode line until ``/swarm off``."""
+    from pi_dynamic_workflows.swarm import COMMAND_INSTRUCTION, MODE_GUIDELINE
+
+    offered: list[set[str]] = []
+    users: list[str] = []
+    systems: list[str] = []
+
+    async def stream(model, context, options=None):
+        offered.append({tool.name for tool in context.tools})
+        systems.append(context.system_prompt or "")
+        last = [m for m in context.messages if getattr(m, "role", None) == "user"][-1]
+        content = last.content
+        users.append(content if isinstance(content, str) else content[0]["text"])
+        return await mock_text_stream(model, context, options)
+
+    config = _load(tmp_path, monkeypatch, "")
+    session = await JsonlSessionRepo(tmp_path / "sessions").create({"cwd": str(tmp_path)})
+    harness = await create_session_harness(
+        session=session, cwd=tmp_path, config=config, stream_fn=stream, home=tmp_path / "home"
+    )
+    await harness.prompt("Hello")
+    await harness.prompt("/swarm Add a CLI and its tests.")
+    await harness.prompt("Now rename the CLI.")
+    await harness.prompt("/swarm off")
+    await harness.prompt("What changed?")
+    assert ["swarm" in names for names in offered] == [False, True, True, False]
+    assert [MODE_GUIDELINE in system for system in systems] == [False, True, True, False]
+    assert users[1] == f"{COMMAND_INSTRUCTION}\n\nAdd a CLI and its tests."
+    assert users[2] == "Now rename the CLI."

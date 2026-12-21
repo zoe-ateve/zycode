@@ -72,11 +72,18 @@ You review code. List each bug with its file and line. Change nothing.
 `pi-rust` has the same `task` tool (`crates/zycode-acp/src/task.rs`). `[task] enabled = false`
 in `agent.toml` removes it in both engines.
 
-## The `swarm` tool (off by default)
+## The `swarm` tool and swarm mode (`/swarm`)
 
 `swarm(goal, tasks, verify, workers?)` runs a job as a team: version 1 of phase M4,
 [`docs/specs/2026-12-21-swarm-v1-design.md`](https://github.com/zy1233/zycode/blob/main/docs/specs/2026-12-21-swarm-v1-design.md).
-It exists only with `[swarm] enabled = true` in `agent.toml`. `pi-rust` has the same tool
+The user turns swarm mode on for the session with `/swarm <job>` (the job runs at once, with one
+sentence before it that asks for the tool) or `/swarm on`, and off with `/swarm off`. While it
+is on, every turn has the tool and a guideline that says the user asked for swarms (use one for
+a job with several parts, do a small change alone). When the mode turns on, one line tells the
+user that a swarm uses more tokens and more time than one agent. `/swarm` alone shows the usage
+and whether the mode is on. The mode lives in the agent process: a session that is opened again
+has it off. With `[swarm] enabled = true` in `agent.toml` the tool is in every turn, for the
+model to call by itself. `pi-rust` has the same tool and command
 (`crates/zycode-acp/src/swarm.rs`).
 
 - The session agent is the coordinator: it gives the goal, a first board of 1 to 12 tasks
@@ -98,9 +105,8 @@ It exists only with `[swarm] enabled = true` in `agent.toml`. `pi-rust` has the 
   `bash` output. `details` has the tasks, the verdicts and the usage of all the agents (not
   added to the parent message).
 - No annotations, as `task`: `ask` mode and Auto ask before each call.
-- `[swarm] prefer = true` adds a line to the system prompt that asks the model to use `swarm`
-  for any job of more than one step (for the comparison in the spec, section 6).
-  `[swarm] timeout_seconds` (900) limits one worker or verifier run.
+- `[swarm] timeout_seconds` (900) limits one worker or verifier run. `[swarm] prefer` was
+  removed: use swarm mode (`/swarm <job>` or `/swarm on`).
 
 ## How a script runs
 

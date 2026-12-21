@@ -91,6 +91,9 @@ struct SessionState {
     context_used: Mutex<Option<u64>>,
     /// Whether `available_commands_update` went out (`_commands_advertised`).
     commands_advertised: AtomicBool,
+    /// Swarm mode (`/swarm on`, `/swarm <job>`; `/swarm off`): the `swarm` tool and its mode line
+    /// in every turn. It lives in this process: a session that is opened again has it off.
+    swarm_mode: AtomicBool,
     /// X9: the steers of the running prompt, and where that prompt is.
     steers: Mutex<SteerState>,
     /// Auto for this session (`AutoSession`): on while the mode is `auto`.
@@ -1005,6 +1008,7 @@ impl Agent {
             skills: Mutex::new(Arc::new(skills)),
             context_used: Mutex::new(context_used),
             commands_advertised: AtomicBool::new(false),
+            swarm_mode: AtomicBool::new(false),
             steers: Mutex::new(SteerState::default()),
             auto,
             mcp,
@@ -2263,6 +2267,13 @@ impl Agent {
                 "input": {"hint": "<args>"},
             }));
         }
+        // `/swarm` (`pi-dynamic-workflows`): swarm mode for the session.
+        seen.insert(crate::swarm::COMMAND.to_string());
+        commands.push(json!({
+            "name": crate::swarm::COMMAND,
+            "description": crate::swarm::COMMAND_DESCRIPTION,
+            "input": {"hint": "<job> | on | off"},
+        }));
         for skill in state.skills().iter() {
             let name = format!("skill:{}", skill.name);
             if !seen.insert(name.clone()) {
@@ -2389,6 +2400,10 @@ impl Agent {
         state.auto.note_user_message(&text);
         // `/auto-log`, `/mcp` and `/goal`: commands of the session, answered with no model call
         // (`dispatch_command`).
+        // `/swarm`: swarm mode (`pi-dynamic-workflows`). `/swarm <job>` turns it on and asks for
+        // the tool in this turn (`CommandPrompt`); `on`, `off` and nothing are answered with no
+        // model call.
+        let mut swarm_job: Option<String> = None;
         if let Some((name, args)) = slash_command(&text) {
             let output = match name {
                 LOG_COMMAND => Some(crate::auto::format_log(
@@ -2397,6 +2412,35 @@ impl Agent {
                 )),
                 zycode_mcp::COMMAND => Some(state.mcp.command(args).await),
                 crate::goal::COMMAND => Some(state.goal.command(args)),
+                crate::swarm::COMMAND => {
+                    let workers = self.config().swarm.workers;
+                    match crate::swarm::parse_command(args) {
+                        crate::swarm::Command::Usage => Some(crate::swarm::fill(
+                            crate::swarm::COMMAND_USAGE,
+                            workers,
+                            state.swarm_mode.load(Ordering::SeqCst),
+                        )),
+                        crate::swarm::Command::On => {
+                            self.set_swarm_mode(&state, true).await;
+                            Some(crate::swarm::fill(crate::swarm::COMMAND_ON, workers, true))
+                        }
+                        crate::swarm::Command::Off => {
+                            self.set_swarm_mode(&state, false).await;
+                            Some(crate::swarm::COMMAND_OFF.to_string())
+                        }
+                        crate::swarm::Command::Job(job) => {
+                            if self.set_swarm_mode(&state, true).await {
+                                state.notices.notify(crate::swarm::fill(
+                                    crate::swarm::COMMAND_ON,
+                                    workers,
+                                    true,
+                                ));
+                            }
+                            swarm_job = Some(job.to_string());
+                            None
+                        }
+                    }
+                }
                 _ => None,
             };
             if let Some(output) = output {
@@ -2438,7 +2482,7 @@ impl Agent {
                 definitions,
             )));
         }
-        if config.swarm.enabled {
+        if config.swarm.enabled || state.swarm_mode.load(Ordering::SeqCst) {
             tools.push(Arc::new(crate::swarm::SwarmTool::new(
                 bridge,
                 config.swarm.settings(),
@@ -2461,10 +2505,11 @@ impl Agent {
             .await
             .map_err(|busy| session_in_use_error(busy.holder.as_ref()))?;
         self.take_in_other_writes(&turn.state).await?;
-        let user = user_message(
-            expand_skill_command(&turn.text, &state.skills()),
-            turn.images.clone(),
-        );
+        let user_text = match &swarm_job {
+            Some(job) => crate::swarm::command_prompt(job),
+            None => expand_skill_command(&turn.text, &state.skills()),
+        };
+        let user = user_message(user_text, turn.images.clone());
         let (result, calls) = self
             .run_prompt(&turn.state, user, tools, system_prompt, token.clone())
             .await;
@@ -2845,6 +2890,16 @@ impl Agent {
 
     /// The session's system prompt: the kept one, else built now (prompt files and skills on
     /// a blocking thread; `<git_status>` only in a trusted project, Invariant 9).
+    /// Turn swarm mode on or off; `true` when it changed. The kept system prompt goes, as the
+    /// tool and its mode line come or go (`register_tool` again in Python).
+    async fn set_swarm_mode(&self, state: &SessionState, on: bool) -> bool {
+        if state.swarm_mode.swap(on, Ordering::SeqCst) == on {
+            return false;
+        }
+        *state.system_prompt.lock().await = None;
+        true
+    }
+
     async fn system_prompt(&self, state: &SessionState, tools: &[&str]) -> Result<String, String> {
         let mut kept = state.system_prompt.lock().await;
         if let Some(prompt) = kept.as_ref() {
@@ -2878,7 +2933,7 @@ impl Agent {
             .lock_ignore_poison()
             .as_deref()
             .map(crate::agents::agents_guideline);
-        options.swarm_prefer = config.swarm.enabled && config.swarm.prefer;
+        options.swarm_mode = state.swarm_mode.load(Ordering::SeqCst);
         if config.git_enabled && trusted {
             options.git_status = snapshot_git_context(
                 &cwd,
