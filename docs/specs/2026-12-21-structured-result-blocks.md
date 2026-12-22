@@ -1,6 +1,6 @@
 # Structured result blocks: design
 
-Date: 2026-12-21. Status: **draft, for the owner's decision.** The first block, the progress card of `task` and `swarm`, is built and is ACP extension X14 (`_meta["pi/progress"]`, `docs/specs/2026-11-05-acp-extension-registry.md`). The other blocks in this document are not built.
+Date: 2026-12-21. Status: **decided** (the owner, 2026-12-22, section 8); not built except X14. The first block, the progress card of `task` and `swarm`, is built and is ACP extension X14 (`_meta["pi/progress"]`, `docs/specs/2026-11-05-acp-extension-registry.md`). The other blocks in this document are not built yet.
 
 Research: the Claude Doc "OpenAI Intelligent UI 调研与 zycode 借鉴" (2026-12-21) compares the three frontends with OpenAI's article "How we built Intelligent UI" and recommends this design as item B.
 
@@ -45,7 +45,7 @@ Two forms are possible. The owner decides (question Q1).
 - **(a) One key per kind**, as X14: `_meta["pi/progress"]`, `_meta["pi/table"]`, ... Each key is one register item with its own capability. Simple for a client: it looks for the keys it knows. Many items in the register.
 - **(b) One key for all**: `_meta["pi/blocks"] = [{"kind": "table", ...}, {"kind": "facts", ...}]`, one register item, one capability `"blocks": ["progress", "table", "facts"]` that lists the kinds the agent can send. X14 stays as it is, as an alias of a `progress` block, until a release removes it.
 
-Recommendation: **(b)**. A result can then carry two blocks (a table and facts) in order, and a new kind needs no new register item, only a new entry in the list of kinds. The type is one Rust enum in `zycode-protocol` (as `ToolProgress`), with one variant per kind.
+Decision (Q1, 2026-12-22): **(b)**. A result can then carry two blocks (a table and facts) in order, and a new kind needs no new register item, only a new entry in the list of kinds. The type is one Rust enum in `zycode-protocol` (as `ToolProgress`), with one variant per kind.
 
 In both forms:
 
@@ -59,13 +59,13 @@ In both forms:
 | TUI (`zypi`) | lines with marks and muted text under the tool's title; a table with columns cut to the width | `scrollback/blocks/tool/other.rs` (as `set_progress`), a new `blocks.rs` for `table` |
 | VS Code | DOM elements built with `textContent`; a `<table>` for `table`; CSS in `media/chat.css` | `src/core/tool-progress.ts` grows into `tool-blocks.ts`; the webview draws |
 | Desktop app | nsh `View` and `Text`; a table as rows of `Text` | `src/ade/toolProgress.ts` grows; the daemon keeps the blocks in `ToolCallRecord` (as `progress`) |
-| Agents window (`zycode-ahp`) | not mapped; it shows the text | — |
+| Agents window (`zycode-ahp`) | text content of the tool call (`chat/toolCallContentChanged` while it runs, `chat/toolCallComplete` at its end): the summary line and the rows of each block, before the output text; a `table` as aligned text rows, or as a Markdown table if VS Code renders Markdown in that content (not checked) | `crates/zycode-ahp/src/projection.rs` (`on_tool_output`, `on_tool_end`); the X14 card first, from `SessionEventKind::ToolProgress` |
 
 The daemon carries the blocks as data and does not interpret them, except to keep the last one of each kind.
 
 ## 5. Session file and replay
 
-X14 is live only: a session that is opened again shows the text, not the card. The final result's `details` are in the session file of both engines, so a replay can send the blocks again. This needs a small change in `project_message_replay` (Python) and `project_replay` (Rust). Question Q3.
+Decision (Q3, 2026-12-22): replay the blocks, after step 4. X14 is live only today: a session that is opened again shows the text, not the card. The final result's `details` are in the session file of both engines, so a replay can send the blocks again. This needs a small change in `project_message_replay` (Python) and `project_replay` (Rust). Question Q3.
 
 ## 6. MCP tools (later)
 
@@ -73,20 +73,22 @@ MCP has `structuredContent` and an `outputSchema` for a tool. A later step can m
 
 ## 7. Work, in order
 
-1. Decide Q1 to Q4.
+1. Decide Q1 to Q4 (done, 2026-12-22).
 2. Add the type of the chosen wire to `zycode-protocol`, with the summary of each kind and tests.
 3. `facts` on the final result of `task`, and `table` on the final result of `swarm`, in both engines, with the same values (shared test values, as the swarm texts).
-4. Draw `facts` and `table` in the three frontends. One PR for the engines and the protocol, one PR for the frontends, if the owner wants smaller PRs.
-5. Replay (if Q3 is yes).
+4. Draw `facts` and `table` in the three frontends and in the Agents window (Q4), and map the X14 card in the Agents window too. One PR for the engines and the protocol, one PR for the frontends, if the owner wants smaller PRs.
+5. Replay (Q3).
 
 Size: steps 2 to 4 are about the size of X14 (one PR, about 1,000 lines with tests).
 
-## 8. Questions for the owner
+## 8. Decisions
 
-- **Q1.** Wire form (a) or (b)? Recommendation: (b).
-- **Q2.** Which kinds first? Recommendation: `facts` and `table`, on the final results of `task` and `swarm`.
-- **Q3.** Replay the blocks when a session is opened again? Recommendation: yes, after step 4.
-- **Q4.** Should the Agents window (`zycode-ahp`) map the blocks? Recommendation: no, until VS Code's own chat view has them and the owner has looked at them.
+The owner decided on 2026-12-22: "前三个按你的建议，agents窗口也要显示" (the first three as recommended; the Agents window shows them too).
+
+- **Q1.** Wire form: **(b)**, one key `_meta["pi/blocks"]` with a list of blocks; X14 stays as an alias of a `progress` block until a release removes it.
+- **Q2.** First kinds: **`facts`** on the final result of `task`, and **`table`** on the final board of `swarm`.
+- **Q3.** Replay: **yes**, after step 4.
+- **Q4.** Agents window: **yes**, it shows the blocks (the recommendation was no). It also shows the X14 card. Section 4 says how.
 
 ## 9. Not checked
 
