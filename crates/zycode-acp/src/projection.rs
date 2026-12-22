@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use zycode_core::{AgentEventKind, AssistantEventKind, ContentBlock, Message, ToolResult};
 use zycode_harness::skills::skill_invocation_command;
-use zycode_protocol::{ACP_PROGRESS_META, ACP_TOOL_NAME_META};
+use zycode_protocol::{ACP_BLOCKS_META, ACP_PROGRESS_META, ACP_TOOL_NAME_META};
 
 pub fn tool_kind(name: &str) -> &'static str {
     match name {
@@ -156,13 +156,18 @@ fn tool_call_start(
     Value::Object(update)
 }
 
-/// X14: the `details.progress` of a sub-agent tool's result (`task`, `swarm`) as
-/// `_meta["pi/progress"]`, so a client can draw it as a card.
+/// X14 and X15: the `details.progress` of a sub-agent tool's result (`task`, `swarm`) as
+/// `_meta["pi/progress"]`, and its `details.blocks` (a list) as `_meta["pi/blocks"]`, so a
+/// client can draw them.
 fn progress_meta(details: &Value) -> Option<Value> {
-    let progress = details.get("progress").filter(|p| p.is_object())?;
     let mut meta = Map::new();
-    meta.insert(ACP_PROGRESS_META.into(), progress.clone());
-    Some(Value::Object(meta))
+    if let Some(progress) = details.get("progress").filter(|p| p.is_object()) {
+        meta.insert(ACP_PROGRESS_META.into(), progress.clone());
+    }
+    if let Some(blocks) = details.get("blocks").filter(|b| b.is_array()) {
+        meta.insert(ACP_BLOCKS_META.into(), blocks.clone());
+    }
+    (!meta.is_empty()).then_some(Value::Object(meta))
 }
 
 fn tool_call_update(
@@ -510,6 +515,13 @@ pub fn project_replay(message: &Message) -> Vec<Value> {
             if content.is_none() && !text.is_empty() {
                 content = Some(vec![tool_content(&text)]);
             }
+            // X14 and X15: the last card and the result blocks are in the stored `details`, so
+            // a session that is opened again shows them as the live call did.
+            if let Some(Value::Object(extra)) = progress_meta(&result.details) {
+                for (key, value) in extra {
+                    meta[key] = value;
+                }
+            }
             let status = if result.is_error {
                 "failed"
             } else {
@@ -624,7 +636,10 @@ mod tests {
             "w1 start t1: a"
         );
 
-        let end = ToolResult::text("Swarm finished.").with_details(json!({"progress": card}));
+        let blocks = json!([{"kind": "table", "title": "Board",
+            "columns": [{"name": "Task"}], "rows": [["t1 a"]]}]);
+        let end = ToolResult::text("Swarm finished.")
+            .with_details(json!({"progress": card, "blocks": blocks}));
         let updates = projector.project(
             &AgentEventKind::ToolExecutionEnd {
                 tool_call_id: "s1".into(),
@@ -635,8 +650,10 @@ mod tests {
             "/w",
         );
         assert_eq!(updates[0]["_meta"]["pi/progress"], card);
+        assert_eq!(updates[0]["_meta"]["pi/blocks"], blocks);
 
-        let plain = ToolResult::text("ok").with_details(json!({"progress": "not an object"}));
+        let plain = ToolResult::text("ok")
+            .with_details(json!({"progress": "not an object", "blocks": "not a list"}));
         let updates = projector.project(
             &AgentEventKind::ToolExecutionUpdate {
                 tool_call_id: "r1".into(),
@@ -647,6 +664,39 @@ mod tests {
             "/w",
         );
         assert!(updates[0].get("_meta").is_none());
+    }
+
+    /// X14 and X15 (owner's decision Q3, 2026-12-22): the replay of a stored `swarm` result
+    /// sends its card and its blocks again, beside `isReplay`.
+    #[test]
+    fn project_replay_sends_the_card_and_the_blocks_again() {
+        let card = json!({"kind": "swarm", "goal": "g", "counts": {"done": 1},
+            "tasks": [{"id": "t1", "title": "a", "status": "done", "worker": "w1"}]});
+        let blocks = json!([{"kind": "table", "title": "Board",
+            "columns": [{"name": "Task"}], "rows": [["t1 a"]]}]);
+        let result = zycode_core::ToolResultMessage {
+            tool_call_id: "s1".into(),
+            tool_name: "swarm".into(),
+            content: vec![ContentBlock::text("Swarm finished.")],
+            details: json!({"progress": card, "blocks": blocks, "goal": "g"}),
+            is_error: false,
+            timestamp: 1000,
+        };
+        let updates = project_replay(&Message::ToolResult(result));
+        assert_eq!(updates[0]["_meta"]["isReplay"], true);
+        assert_eq!(updates[0]["_meta"]["pi/progress"], card);
+        assert_eq!(updates[0]["_meta"]["pi/blocks"], blocks);
+
+        let plain = zycode_core::ToolResultMessage {
+            tool_call_id: "r1".into(),
+            tool_name: "read".into(),
+            content: vec![ContentBlock::text("x")],
+            details: json!({"blocks": "not a list"}),
+            is_error: false,
+            timestamp: 1000,
+        };
+        let updates = project_replay(&Message::ToolResult(plain));
+        assert_eq!(updates[0]["_meta"], json!({"isReplay": true}));
     }
 
     #[test]

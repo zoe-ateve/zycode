@@ -93,7 +93,7 @@ fn tool_names(request: &Value) -> Vec<String> {
 
 #[tokio::test]
 async fn a_task_runs_a_sub_agent_whose_calls_the_session_asks_about() {
-    let (client, home, requests) = run_prompt(
+    let (mut client, home, requests) = run_prompt(
         vec![
             tool_calls(&[(
                 "task",
@@ -151,6 +151,21 @@ async fn a_task_runs_a_sub_agent_whose_calls_the_session_asks_about() {
         ]
     );
 
+    // X15: the final update has the facts of the run.
+    let facts = &last["_meta"]["pi/blocks"][0];
+    assert_eq!(facts["kind"], "facts");
+    assert_eq!(facts["title"], "Sub-agent");
+    let labels: Vec<&str> = facts["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert_eq!(labels[0], "Agent");
+    assert!(labels.contains(&"Tool calls"), "{facts}");
+    assert!(labels.contains(&"Tokens"), "{facts}");
+    assert_eq!(labels.last(), Some(&"Time"));
+
     let requests = requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 4);
     // The session offers `task`, and its system prompt lists the definitions.
@@ -177,6 +192,28 @@ async fn a_task_runs_a_sub_agent_whose_calls_the_session_asks_about() {
     let result = requests[3]["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(result["role"], "tool");
     assert!(result.to_string().contains("I wrote note.txt."), "{result}");
+
+    // X14 and X15 (Q3): a session that is opened again sends the facts of the run again.
+    let session = client
+        .seen
+        .iter()
+        .find_map(|m| m["params"]["sessionId"].as_str().map(str::to_owned))
+        .unwrap();
+    let before = client.updates("tool_call_update").len();
+    let load = client
+        .call(
+            "session/load",
+            json!({"sessionId": session, "cwd": work, "mcpServers": []}),
+        )
+        .await;
+    assert!(load.get("error").is_none(), "{load}");
+    let replayed = client.updates("tool_call_update").split_off(before);
+    let facts = replayed
+        .iter()
+        .find(|u| u["_meta"]["isReplay"] == true && u["_meta"]["pi/blocks"].is_array())
+        .expect("a replayed update with the blocks");
+    assert_eq!(facts["_meta"]["pi/blocks"][0]["kind"], "facts");
+    assert_eq!(facts["status"], "completed");
 }
 
 #[tokio::test]
@@ -533,6 +570,16 @@ async fn a_swarm_runs_its_board_and_a_fix_round() {
         }),
         "no card had t1 in hand"
     );
+    // X15: the final update has the board as a table.
+    let table = &last["_meta"]["pi/blocks"][0];
+    assert_eq!(table["kind"], "table");
+    assert_eq!(table["title"], "Board");
+    let rows = table["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0][0], "t1 write the note");
+    assert_eq!(rows[0][1], "done");
+    assert_eq!(rows[0][2], "w1");
+    assert!(table.get("more").is_none(), "{table}");
 }
 
 #[tokio::test]

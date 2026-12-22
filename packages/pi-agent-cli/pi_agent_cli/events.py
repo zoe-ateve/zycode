@@ -79,15 +79,25 @@ TOOL_NAME_META = "pi/toolName"
 #: ``_meta`` key of a ``tool_call_update`` that holds the card of a sub-agent tool (``task``,
 #: ``swarm``): the ``details["progress"]`` of its partial or final result (ACP extension X14).
 PROGRESS_META = "pi/progress"
+BLOCKS_META = "pi/blocks"
 
 
 def _progress_meta(result: Any) -> dict[str, Any] | None:
-    """X14: ``{"pi/progress": card}`` when the result's details hold a card, else ``None``."""
+    """X14 and X15: ``{"pi/progress": card, "pi/blocks": [...]}`` from the result's details
+    (a card and a list of result blocks), each only when present; ``None`` when neither is."""
     details = getattr(result, "details", None)
     if details is None and isinstance(result, dict):
         details = result.get("details")
-    card = details.get("progress") if isinstance(details, dict) else None
-    return {PROGRESS_META: card} if isinstance(card, dict) else None
+    if not isinstance(details, dict):
+        return None
+    meta: dict[str, Any] = {}
+    card = details.get("progress")
+    if isinstance(card, dict):
+        meta[PROGRESS_META] = card
+    blocks = details.get("blocks")
+    if isinstance(blocks, list):
+        meta[BLOCKS_META] = blocks
+    return meta or None
 
 
 def _cua_tool_title(name: str, args: dict[str, Any]) -> str:
@@ -689,6 +699,9 @@ def project_message_replay(message: Any) -> Iterator[SessionUpdate]:
                 content_list = _result_content(tc_name, details, message, bool(is_err))
             if not content_list and txt:
                 content_list = [tool_content(text_block(txt))]
+            # X14 and X15: the last card and the result blocks are in the stored details, so a
+            # session that is opened again shows them as the live call did.
+            replay_result_meta.update(_progress_meta({"details": details}) or {})
             status = "failed" if is_err else "completed"
             update = update_tool_call(
                 str(tc_id),

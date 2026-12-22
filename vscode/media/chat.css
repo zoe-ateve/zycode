@@ -1170,3 +1170,65 @@ mark.match {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* X15: result blocks (facts, table) in place of the card. */
+.tool-block + .tool-block {
+  margin-top: 6px;
+}
+.tool-fact {
+  display: flex;
+  gap: 8px;
+}
+.tool-fact-label {
+  color: var(--vscode-descriptionForeground);
+  min-width: 6em;
+}
+.tool-fact-value {
+  overflow-wrap: anywhere;
+}
+.tool-table {
+  border-collapse: collapse;
+  margin-top: 2px;
+}
+.tool-table th,
+.tool-table td {
+  padding: 1px 10px 1px 0;
+  text-align: left;
+  white-space: nowrap;
+}
+.tool-table th {
+  font-weight: 600;
+  color: var(--vscode-descriptionForeground);
+}
+.tool-table .tool-cell-right {
+  text-align: right;
+}
+.tool-file {
+  display: flex;
+  gap: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.tool-file-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tool-file-line,
+.tool-file-count {
+  color: var(--vscode-descriptionForeground);
+}
+.tool-check {
+  display: flex;
+  gap: 6px;
+}
+.tool-check-mark {
+  width: 1em;
+  text-align: center;
+  color: var(--vscode-descriptionForeground);
+}
+.tool-check-done .tool-check-text {
+  color: var(--vscode-descriptionForeground);
+}
+.tool-check-blocked .tool-check-mark,
+.tool-check-failed .tool-check-mark {
+  color: var(--vscode-errorForeground);
+}

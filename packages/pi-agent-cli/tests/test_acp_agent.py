@@ -795,6 +795,35 @@ def test_project_message_replay_bash():
     }
 
 
+def test_project_message_replay_sends_the_card_and_the_blocks_again():
+    """X14 and X15 (owner's decision Q3, 2026-12-22): the replay of a stored ``swarm`` result
+    sends its card and its blocks again, beside ``isReplay``."""
+    from pi_agent_cli.events import project_message_replay
+    from pi_agent_core.messages import ToolResultMessage
+
+    card = {"kind": "swarm", "goal": "g", "counts": {"done": 1}, "tasks": []}
+    blocks = [{"kind": "table", "title": "Board", "columns": [{"name": "Task"}], "rows": [["t1"]]}]
+    result_msg = ToolResultMessage(
+        toolCallId="s1",
+        toolName="swarm",
+        content=[{"type": "text", "text": "Swarm finished."}],
+        details={"progress": card, "blocks": blocks, "goal": "g"},
+        isError=False,
+    )
+    [update] = list(project_message_replay(result_msg))
+    assert update.field_meta == {"isReplay": True, "pi/progress": card, "pi/blocks": blocks}
+
+    plain = ToolResultMessage(
+        toolCallId="r1",
+        toolName="read",
+        content=[{"type": "text", "text": "x"}],
+        details={"blocks": "not a list"},
+        isError=False,
+    )
+    [other] = list(project_message_replay(plain))
+    assert other.field_meta == {"isReplay": True}
+
+
 # ---------------------------------------------------------------------------
 # Slash command routing via ACP (P7-07 fix)
 # ---------------------------------------------------------------------------
@@ -1746,23 +1775,25 @@ def test_project_event_sends_a_sub_agent_tools_card_in_meta():
     assert update.field_meta == {"pi/progress": card}
     assert update.content[0].content.text == "w1 start t1: a"
 
+    blocks = [{"kind": "table", "title": "Board", "columns": [{"name": "Task"}], "rows": [["t1"]]}]
     end = ToolExecutionEndEvent(
         tool_call_id="s1",
         tool_name="swarm",
         result=AgentToolResult(
             content=[{"type": "text", "text": "Swarm finished."}],
-            details={"progress": card},
+            details={"progress": card, "blocks": blocks},
         ),
         is_error=False,
     )
     [final] = list(project_event(end))
-    assert final.field_meta == {"pi/progress": card}
+    assert final.field_meta == {"pi/progress": card, "pi/blocks": blocks}
 
     plain = ToolExecutionUpdateEvent(
         tool_call_id="r1",
         tool_name="read",
         partial_result=AgentToolResult(
-            content=[{"type": "text", "text": "x"}], details={"progress": "not a card"}
+            content=[{"type": "text", "text": "x"}],
+            details={"progress": "not a card", "blocks": "not a list"},
         ),
         args={},
     )

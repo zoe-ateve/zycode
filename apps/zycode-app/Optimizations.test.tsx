@@ -11,6 +11,7 @@ import {
   relativeSubpath,
 } from "./src/ade/historyGroups";
 import { ICON_NAMES, iconSvgUri } from "./src/ade/icons";
+import { checklistMark, fileLines, knownBlocks, tableLines } from "./src/ade/resultBlocks";
 import { progressRows, progressSummary, statusMark } from "./src/ade/toolProgress";
 
 const DESKTOP = { width: 1280, height: 860, platform: "linux" as const };
@@ -471,5 +472,52 @@ describe("Sub-agent progress card (ACP extension X14)", () => {
     expect(progressSummary(card)).toBe("1 tool call");
     expect(progressRows(card)).toEqual([]);
     expect(statusMark("failed")).toBe("✗");
+  });
+});
+
+describe("Result blocks (ACP extension X15)", () => {
+  test("a table lines up its columns as zycode-protocol does", () => {
+    // The same lines as `ResultBlock::text_lines` in zycode-protocol, without the title.
+    expect(
+      tableLines({
+        kind: "table",
+        title: "Board",
+        columns: [{ name: "Task" }, { name: "Status" }, { name: "Tokens", align: "right" }],
+        rows: [
+          ["t1 write the note", "done", "27"],
+          ["t2 check", "failed", "1500"],
+        ],
+        more: 3,
+      }),
+    ).toEqual([
+      "Task               Status  Tokens",
+      "t1 write the note  done        27",
+      "t2 check           failed    1500",
+      "+3 more rows",
+    ]);
+  });
+
+  test("a block of an unknown kind is left out", () => {
+    const blocks = [
+      { kind: "facts" as const, title: "Sub-agent", items: [{ label: "Agent", value: "explore" }] },
+      { kind: "chart" } as never,
+    ];
+    expect(knownBlocks(blocks).map((b) => b.kind)).toEqual(["facts"]);
+    expect(knownBlocks(null)).toEqual([]);
+  });
+
+  test("files and checklist marks match zycode-protocol", () => {
+    expect(
+      fileLines({
+        kind: "files",
+        title: "4 matches in 2 files",
+        items: [
+          { path: "src/a.rs", line: 3, count: 3 },
+          { path: "b.rs", line: 9, count: 1 },
+        ],
+        more: 1,
+      }),
+    ).toEqual(["src/a.rs:3  (3)", "b.rs:9  (1)", "+1 more files"]);
+    expect(["done", "doing", "blocked", "new"].map(checklistMark)).toEqual(["✓", "▸", "!", "·"]);
   });
 });

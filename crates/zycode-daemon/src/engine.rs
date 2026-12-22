@@ -2099,9 +2099,18 @@ async fn handle_acp_notification(
                                     .map(str::to_owned)
                             })
                             .unwrap_or_default();
+                        // X14 and X15: the stored card and result blocks of the call.
+                        let progress = zycode_protocol::ToolProgress::from_meta(meta);
+                        let blocks = zycode_protocol::blocks_from_meta(meta);
                         if let Some(rec) =
                             acc.tool_calls.iter_mut().find(|tc| tc.tool_call_id == id)
                         {
+                            if progress.is_some() {
+                                rec.progress = progress;
+                            }
+                            if !blocks.is_empty() {
+                                rec.blocks = blocks;
+                            }
                             rec.status = status.to_owned();
                             if exit_code.is_some() {
                                 rec.exit_code = exit_code;
@@ -2121,6 +2130,8 @@ async fn handle_acp_notification(
                                 exit_code,
                                 output,
                                 diffs,
+                                progress,
+                                blocks,
                                 started_at_ms: now_unix_ms(),
                                 finished_at_ms: Some(now_unix_ms()),
                                 ..Default::default()
@@ -2137,6 +2148,15 @@ async fn handle_acp_notification(
                         bus.emit(SessionEventKind::ToolProgress {
                             tool_call_id: id.clone(),
                             progress,
+                        })
+                        .await;
+                    }
+                    // X15: the result blocks, before the end of the call.
+                    let blocks = zycode_protocol::blocks_from_meta(meta);
+                    if !blocks.is_empty() {
+                        bus.emit(SessionEventKind::ToolBlocks {
+                            tool_call_id: id.clone(),
+                            blocks,
                         })
                         .await;
                     }
@@ -3405,6 +3425,48 @@ mod tests {
         );
     }
 
+    /// X15: a `_meta["pi/blocks"]` list becomes a `ToolBlocks` event before the end of the
+    /// same update; a list with only unknown kinds sends none.
+    #[tokio::test]
+    async fn result_blocks_in_meta_go_out_as_a_tool_blocks_event() {
+        let bus = steer_bus();
+        let text =
+            |t: &str| json!([{ "type": "content", "content": { "type": "text", "text": t } }]);
+        let events = events_of(
+            &bus,
+            vec![
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "s1",
+                    "status": "in_progress", "content": text("w1 start t1: a"),
+                    "_meta": { "pi/blocks": [{ "kind": "chart" }] } }),
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "s1",
+                    "status": "completed", "content": text("Swarm finished."),
+                    "_meta": { "pi/blocks": [{ "kind": "table", "title": "Board",
+                        "columns": [{ "name": "Task" }], "rows": [["t1 a"]] }] } }),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|e| match e {
+                SessionEventKind::ToolBlocks {
+                    tool_call_id,
+                    blocks,
+                } => format!("blocks {tool_call_id} {}", blocks[0].text_lines().join("|")),
+                SessionEventKind::ToolUpdate { chunk, .. } => format!("update {chunk:?}"),
+                SessionEventKind::ToolEnd { output, .. } => format!("end {output:?}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "update \"w1 start t1: a\\n\"",
+                "blocks s1 Board|Task|t1 a",
+                "end Some(\"Swarm finished.\")",
+            ]
+        );
+    }
+
     #[test]
     fn a_progress_delta_keeps_only_new_lines() {
         assert_eq!(progress_delta(None, "a\nb"), "a\nb\n");
@@ -3721,6 +3783,31 @@ mod tests {
                     "_meta": { "isReplay": true }
                 }
             }),
+            json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "s-1",
+                    "title": "swarm g",
+                    "status": "completed",
+                    "_meta": { "isReplay": true, "pi/toolName": "swarm" }
+                }
+            }),
+            json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "s-1",
+                    "status": "completed",
+                    "content": [{ "type": "content",
+                        "content": { "type": "text", "text": "Swarm finished." } }],
+                    "_meta": {
+                        "isReplay": true,
+                        "pi/progress": { "kind": "swarm", "goal": "g", "counts": { "done": 1 },
+                            "tasks": [{ "id": "t1", "title": "a", "status": "done" }] },
+                        "pi/blocks": [{ "kind": "table", "title": "Board",
+                            "columns": [{ "name": "Task" }], "rows": [["t1 a"]] }]
+                    }
+                }
+            }),
         ];
 
         for p in updates {
@@ -3758,6 +3845,14 @@ mod tests {
             Some("thinking 1")
         );
         assert_eq!(snap.committed_messages[1].tool_calls.len(), 1);
+        // X14 and X15: the replayed swarm call keeps its card and its blocks.
+        let swarm = &snap.committed_messages[4].tool_calls[0];
+        assert_eq!(swarm.output, "Swarm finished.");
+        assert_eq!(
+            swarm.progress.as_ref().map(|p| p.summary()).as_deref(),
+            Some("1/1 done")
+        );
+        assert_eq!(swarm.blocks[0].text_lines(), ["Board", "Task", "t1 a"]);
         assert_eq!(
             snap.committed_messages[1].tool_calls[0]
                 .tool_name

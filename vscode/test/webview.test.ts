@@ -1822,6 +1822,62 @@ describe.skipIf(!chrome || !built)("webview: P0 state restore, streaming tools, 
     });
   });
 
+  it("draws the result blocks of a call in place of its card (X15)", () => {
+    const out = run(
+      `${state}
+      state({});
+      const progress = { kind: "swarm", goal: "g", counts: { done: 1 }, more: 0,
+        tasks: [{ id: "t1", title: "read", status: "done", worker: "w1" }] };
+      const blocks = [
+        { kind: "facts", title: "Sub-agent", items: [{ label: "Agent", value: "explore" }] },
+        { kind: "table", title: "Board", columns: [{ name: "Task" }, { name: "Tokens", right: true }], rows: [["t1 read", "27"]], more: 2 },
+      ];
+      host({ type: "toolCall", toolCall: { id: "s1", title: "swarm g", kind: "other", status: "completed", progress, blocks, text: "Swarm finished." } });
+      const card = document.querySelector(".tool-progress");
+      window.__result = {
+        afterHead: card.previousElementSibling.classList.contains("tool-head"),
+        facts: [...card.querySelectorAll(".tool-fact")].map((f) => [...f.children].map((c) => c.textContent)),
+        head: [...card.querySelectorAll(".tool-table th")].map((c) => c.textContent),
+        cells: [...card.querySelectorAll(".tool-table td")].map((c) => c.textContent),
+        right: card.querySelectorAll(".tool-table td.tool-cell-right").length,
+        more: card.querySelector(".tool-block-table .tool-progress-row")?.textContent,
+        cardRows: [...card.children].filter((c) => c.classList.contains("tool-progress-row")).length,
+      };`,
+    );
+    expect(out).toMatchObject({
+      ok: true,
+      afterHead: true,
+      facts: [["Agent", "explore"]],
+      head: ["Task", "Tokens"],
+      cells: ["t1 read", "27"],
+      right: 1,
+      more: "+2 more rows",
+      cardRows: 0,
+    });
+  });
+
+  it("draws files and a checklist as rows (X15)", () => {
+    const out = run(
+      `${state}
+      state({});
+      const blocks = [
+        { kind: "files", title: "3 matches in 2 files", items: [{ path: "a.rs", line: 1, count: 2 }, { path: "b.rs" }], more: 0 },
+        { kind: "checklist", title: "Goal", items: [{ text: "write", status: "done" }, { text: "ship", status: "blocked" }] },
+      ];
+      host({ type: "toolCall", toolCall: { id: "g1", title: "grep x", kind: "search", status: "completed", blocks, text: "a.rs:1: x" } });
+      const card = document.querySelector(".tool-progress");
+      window.__result = {
+        files: [...card.querySelectorAll(".tool-file")].map((f) => [...f.children].map((c) => c.textContent)),
+        checks: [...card.querySelectorAll(".tool-check")].map((c) => [c.className, c.textContent]),
+      };`,
+    );
+    expect(out).toMatchObject({
+      ok: true,
+      files: [["a.rs", ":1", "2"], ["b.rs"]],
+      checks: [["tool-check tool-check-done", "✓write"], ["tool-check tool-check-blocked", "!ship"]],
+    });
+  });
+
   it("restores draft, chips, and open <details> on initial reset and clears transient state on subsequent resets", () => {
     const preseed = `window.__webviewState = ${JSON.stringify({
       draft: "check @src/app.ts ",

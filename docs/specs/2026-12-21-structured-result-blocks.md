@@ -1,6 +1,6 @@
 # Structured result blocks: design
 
-Date: 2026-12-21. Status: **decided** (the owner, 2026-12-22, section 8); not built except X14. The first block, the progress card of `task` and `swarm`, is built and is ACP extension X14 (`_meta["pi/progress"]`, `docs/specs/2026-11-05-acp-extension-registry.md`). The other blocks in this document are not built yet.
+Date: 2026-12-21. Status: **decided** (the owner, 2026-12-22, section 8); steps 2 to 4 built. The first block, the progress card of `task` and `swarm`, is ACP extension X14 (`_meta["pi/progress"]`). `facts` and `table` are ACP extension X15 (`_meta["pi/blocks"]`, 2026-12-22), in both engines, the three frontends and the Agents window (`docs/specs/2026-11-05-acp-extension-registry.md`). Replay (step 5) is built too. On the owner's word (2026-12-22, "这三个我感觉挺实用"), `files` (`grep`, `find`), `checklist` (the steps of a goal) and the `web_search` table are built as well.
 
 Research: the Claude Doc "OpenAI Intelligent UI 调研与 zycode 借鉴" (2026-12-21) compares the three frontends with OpenAI's article "How we built Intelligent UI" and recommends this design as item B.
 
@@ -31,10 +31,10 @@ We do not take the part that is expensive and has risk: the model does not write
 | Kind | Shape | First producers (proposal) | Built |
 |---|---|---|---|
 | `progress` | a summary line and rows: a board of tasks with status and worker (`swarm`), or a step count and the last step (`task`) | `task`, `swarm` | yes (X14) |
-| `table` | columns (name, align) and up to 50 rows of short cells | the final board of `swarm` (task, status, worker, time, tokens); `web_search` results (title, site) | no |
-| `facts` | up to 12 label/value pairs | the final result of `task` (tool calls, tokens, cost, time); `advisor` (model, tokens) | no |
-| `checklist` | items with `done`, `doing`, `todo`, `failed` | a plan tool, if one is added (the pager already draws a plan view) | no |
-| `files` | paths with an optional line number and a count | `grep` and `find` (path, number of matches) | no |
+| `table` | columns (name, align) and up to 50 rows of short cells | the final board of `swarm` (task, status, worker, time, tokens); `web_search` results (title, site) | yes (X15) |
+| `facts` | up to 12 label/value pairs | the final result of `task` (tool calls, tokens, cost, time); `advisor` (model, tokens) | yes for `task` (X15) |
+| `checklist` | items with `todo`, `doing`, `done`, `blocked`, `failed` | `goal_update` and `goal_complete` (the steps of the goal of `/goal`); no new tool | yes (X15) |
+| `files` | paths with an optional line number and a count | `grep` (path, first line, number of matches) and `find` (path) | yes (X15) |
 
 `progress` already covers a board. `table` and `facts` give the most value next, because two existing tools (`swarm` at its end, `task` at its end) already have the data in `details`.
 
@@ -65,6 +65,8 @@ The daemon carries the blocks as data and does not interpret them, except to kee
 
 ## 5. Session file and replay
 
+Built (2026-12-22): the replay of a stored tool result in both engines copies `details["progress"]` and `details["blocks"]` to the `_meta` of its update. The pager puts them on the block of the replayed call (`apply_replayed_result_meta` in `acp/tracker.rs`), the daemon on the replayed `ToolCallRecord` (so the desktop app shows them), and VS Code merges them as for a live update. The Agents window builds the history of a reopened chat from text and reasoning only, with no tool calls, so it shows no blocks there.
+
 Decision (Q3, 2026-12-22): replay the blocks, after step 4. X14 is live only today: a session that is opened again shows the text, not the card. The final result's `details` are in the session file of both engines, so a replay can send the blocks again. This needs a small change in `project_message_replay` (Python) and `project_replay` (Rust). Question Q3.
 
 ## 6. MCP tools (later)
@@ -92,6 +94,10 @@ The owner decided on 2026-12-22: "前三个按你的建议，agents窗口也要�
 
 ## 9. Not checked
 
+- Built (X15): when a call has result blocks, every client draws them in place of the X14 card (the final `swarm` card and the `table` show the same board). The capability lists `["facts", "table"]`; `progress` stays on its own key. A new list replaces the whole last list of the call.
+- The Agents window shows a `table` as aligned text rows: whether VS Code renders a Markdown table in that content is still not checked, and the rows are aligned only in a fixed-width font.
+
 - No frontend was looked at on a screen with X14: the TUI and the VS Code webview were checked by unit tests, the desktop app only by the type checker and unit tests of the summary (`nsh test` runs in CI).
-- No real model run sent X14 (the tests use fake models).
+- No real model run sent X14 or X15 (the tests use fake models).
+- In the pager, the replay of a call that came completed had no way to take its result: the update went to `orphan_updates` and was dropped. The replay now takes the card and the blocks of that update; the result text of a replayed call is still not drawn (not changed here).
 - How nsh's `Text` wraps a long table row.
