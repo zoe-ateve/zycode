@@ -2,7 +2,6 @@
 //! view of a session, its turns and approvals, a hole in the event numbers, a turn of another
 //! client, a daemon that stops and starts again, and a quit that leaves the session running.
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use pi_acp_lib::AcpClientRx;
@@ -15,12 +14,15 @@ const WAIT: Duration = Duration::from_secs(30);
 
 /// The daemon's calls, through a real connection, with faults on request:
 /// - when `hole` is set, the next live text event does not reach the pump;
+/// - when `full` is set, the event stream ends before the next live text event, as the stream of
+///   a pump that fell too far behind does, and the connection goes on;
 /// - [`Faulty::cut`] closes the connection as a daemon process that stops does: the event
 ///   streams end and the calls fail until the pump connects again. (A daemon in this process
 ///   keeps its connections open after `shutdown`.)
 struct Faulty {
     inner: IpcDaemon,
     hole: Arc<AtomicBool>,
+    full: Arc<AtomicBool>,
     attaches: Mutex<Vec<AttachRequest>>,
     cut: Mutex<CancellationToken>,
     dead: Mutex<Option<u64>>,
@@ -142,24 +144,28 @@ impl DaemonApi for Faulty {
     async fn attach(
         &self,
         req: AttachRequest,
-    ) -> Result<(AttachResponse, mpsc::UnboundedReceiver<EventEnvelope>), ClientError> {
+    ) -> Result<(AttachResponse, mpsc::Receiver<EventEnvelope>), ClientError> {
         self.attaches.lock().unwrap().push(req.clone());
         self.alive()?;
         let (response, mut events) = self.inner.attach(req).await?;
-        let (forward, forwarded) = mpsc::unbounded_channel();
+        let (forward, forwarded) = mpsc::channel(4096);
         let hole = self.hole.clone();
+        let full = self.full.clone();
         let cut = self.cut.lock().unwrap().clone();
         tokio::spawn(async move {
             while let Some(envelope) = tokio::select! {
                 envelope = events.recv() => envelope,
                 () = cut.cancelled() => None,
             } {
-                if matches!(envelope.event, SessionEventKind::TextDelta { .. })
-                    && hole.swap(false, Ordering::SeqCst)
-                {
-                    continue;
+                if matches!(envelope.event, SessionEventKind::TextDelta { .. }) {
+                    if full.swap(false, Ordering::SeqCst) {
+                        break;
+                    }
+                    if hole.swap(false, Ordering::SeqCst) {
+                        continue;
+                    }
                 }
-                if forward.send(envelope).is_err() {
+                if forward.send(envelope).await.is_err() {
                     break;
                 }
             }
@@ -259,10 +265,28 @@ fn describe(message: AcpClientMessage) -> String {
     }
 }
 
+/// A question that waits for the user.
+enum Question {
+    Approval(AcpArgs<acp::RequestPermissionRequest>),
+    Form(AcpArgs<acp::ExtRequest>),
+}
+
+impl Question {
+    /// Whether the backend still waits for the answer.
+    fn is_open(&self) -> bool {
+        match self {
+            Self::Approval(args) => !args.response_tx.is_closed(),
+            Self::Form(args) => !args.response_tx.is_closed(),
+        }
+    }
+}
+
 /// The pager's side: it records each message before it answers it.
 struct Pager {
     seen: Arc<Mutex<Vec<String>>>,
     got: mpsc::UnboundedReceiver<String>,
+    /// Questions that wait for the user, once a test asks for them ([`Pager::hold_questions`]).
+    held: Arc<Mutex<Option<Vec<Question>>>>,
 }
 
 impl Pager {
@@ -270,16 +294,41 @@ impl Pager {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (tell, got) = mpsc::unbounded_channel();
         let record = seen.clone();
+        let held = Arc::new(Mutex::new(None::<Vec<Question>>));
+        let hold = held.clone();
         tokio::spawn(async move {
             while let Some(message) = rx.recv().await {
-                let text = describe(message);
+                let text = match (message, hold.lock().unwrap().as_mut()) {
+                    (AcpClientMessage::RequestPermission(args), Some(held)) => {
+                        let text = format!("held {}", args.request.tool_call.tool_call_id);
+                        held.push(Question::Approval(args));
+                        text
+                    }
+                    (AcpClientMessage::ExtMethod(args), Some(held)) => {
+                        let text = format!("held form {}", args.request.params);
+                        held.push(Question::Form(args));
+                        text
+                    }
+                    (message, _) => describe(message),
+                };
                 record.lock().unwrap().push(text.clone());
                 if tell.send(text).is_err() {
                     break;
                 }
             }
         });
-        Self { seen, got }
+        Self { seen, got, held }
+    }
+
+    /// From now on the user looks at a question and does not answer it.
+    fn hold_questions(&self) {
+        *self.held.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// Of each question that waits for the user: whether the backend still waits for the answer.
+    fn questions_open(&self) -> Vec<bool> {
+        let held = self.held.lock().unwrap();
+        held.iter().flatten().map(Question::is_open).collect()
     }
 
     /// Wait for a message that contains `part`.
@@ -355,6 +404,7 @@ impl Harness {
         let api = Arc::new(Faulty {
             inner,
             hole: Arc::new(AtomicBool::new(false)),
+            full: Arc::new(AtomicBool::new(false)),
             attaches: Mutex::new(Vec::new()),
             cut: Mutex::new(CancellationToken::new()),
             dead: Mutex::new(None),
@@ -435,6 +485,264 @@ async fn an_approval_goes_to_the_pager_and_its_answer_to_the_daemon() {
 }
 
 #[tokio::test]
+async fn a_question_that_another_client_answers_is_taken_back() {
+    let mut h = Harness::start().await;
+    h.pager.hold_questions();
+    let id = h.new_session("attach-elsewhere").await;
+    let phone = ZycodeClient::connect_home(&h.home, "phone")
+        .await
+        .expect("connect the other client");
+    let request = acp::PromptRequest::new(
+        id.clone(),
+        vec![acp::ContentBlock::Text(acp::TextContent::new(
+            "/approve echo hi",
+        ))],
+    );
+    let backend = h.backend.clone();
+    let turn = tokio::spawn(async move { backend.prompt(request).await });
+    h.pager.wait_for("held ").await;
+    assert_eq!(h.pager.questions_open(), [true]);
+    let bus = h.server().state().get_session_bus(&id).await.expect("bus");
+    let pending = bus.snapshot().await.pending_approvals;
+    assert_eq!(pending.len(), 1, "{pending:#?}");
+
+    let answer = phone
+        .respond_approval(ApprovalRespondRequest {
+            session_id: id.clone(),
+            request_id: pending[0].request_id.clone(),
+            decision: "allow_once".to_owned(),
+        })
+        .await
+        .expect("answer of the other client");
+
+    assert!(answer.claimed);
+    let told = h.pager.wait_for(QUESTIONS_WITHDRAWN).await;
+    assert!(told.contains(&id), "{told}");
+    assert_eq!(h.pager.questions_open(), [false]);
+    let answer = tokio::time::timeout(WAIT, turn)
+        .await
+        .expect("the turn did not end")
+        .expect("join")
+        .expect("prompt");
+    assert_eq!(answer.stop_reason, acp::StopReason::EndTurn);
+}
+
+/// The user quits `zypi` and answers on the phone: a quit is no answer.
+#[tokio::test]
+async fn a_quit_leaves_an_open_question_to_the_other_clients() {
+    let mut h = Harness::start().await;
+    h.pager.hold_questions();
+    let id = h.new_session("attach-quit-question").await;
+    let phone = ZycodeClient::connect_home(&h.home, "phone")
+        .await
+        .expect("connect the other client");
+    let request = acp::PromptRequest::new(
+        id.clone(),
+        vec![acp::ContentBlock::Text(acp::TextContent::new(
+            "/approve echo hi",
+        ))],
+    );
+    let backend = h.backend.clone();
+    tokio::spawn(async move { backend.prompt(request).await });
+    h.pager.wait_for("held ").await;
+    let bus = h.server().state().get_session_bus(&id).await.expect("bus");
+    let pending = bus.snapshot().await.pending_approvals;
+    assert_eq!(pending.len(), 1, "{pending:#?}");
+
+    // The event loop of the pager ends first, with its queue of questions; then the backend.
+    drop(h.pager.held.lock().unwrap().take());
+    h.backend.detach_all().await;
+
+    let answer = phone
+        .respond_approval(ApprovalRespondRequest {
+            session_id: id.clone(),
+            request_id: pending[0].request_id.clone(),
+            decision: "allow_once".to_owned(),
+        })
+        .await
+        .expect("answer of the other client");
+    assert!(answer.claimed, "the quit answered the question");
+}
+
+/// The daemon that asked is gone, and the new one does not know the question.
+#[tokio::test]
+async fn a_question_that_a_snapshot_does_not_have_is_taken_back() {
+    let mut h = Harness::start().await;
+    h.pager.hold_questions();
+    let id = h.new_session("attach-gone").await;
+    let phone = ZycodeClient::connect_home(&h.home, "phone")
+        .await
+        .expect("connect the other client");
+    // The turn of another client: its end does not empty the pager's queue of questions.
+    let foreign = id.clone();
+    let turn = tokio::spawn(async move {
+        let _ = phone
+            .prompt_with_attachments(&foreign, "/approve echo hi", Vec::new())
+            .await;
+    });
+    h.pager.wait_for("held ").await;
+
+    h.api.cut();
+    h.server.take().expect("the daemon runs").shutdown().await;
+    h.server = Some(
+        DaemonServer::start(config(&h.home))
+            .await
+            .expect("start the daemon again"),
+    );
+
+    h.pager.wait_for(RESYNC_END).await;
+    let told = h.pager.wait_for(QUESTIONS_WITHDRAWN).await;
+    assert!(told.contains(&id), "{told}");
+    assert_eq!(h.pager.questions_open(), [false]);
+    turn.abort();
+}
+
+/// The install guide of the bundle makes a link to `zypi` in `/usr/local/bin`. On macOS the
+/// path of the running program is then the path of the link.
+#[cfg(unix)]
+#[test]
+fn the_daemon_of_a_bundle_is_found_through_a_link_to_zypi() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bundle = tmp.path().canonicalize().expect("real path").join("lib");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bundle).expect("bundle dir");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    std::fs::write(bundle.join("zypi"), "").expect("zypi");
+    let link = bin.join("zypi");
+    std::os::unix::fs::symlink(bundle.join("zypi"), &link).expect("link");
+
+    // No daemon there: the name alone, for `PATH`.
+    assert_eq!(daemon_program(Some(&link)), Path::new("zycode-daemon"));
+
+    std::fs::write(bundle.join("zycode-daemon"), "").expect("daemon");
+    assert_eq!(daemon_program(Some(&link)), bundle.join("zycode-daemon"));
+    assert_eq!(
+        daemon_program(Some(&bundle.join("zypi"))),
+        bundle.join("zycode-daemon")
+    );
+}
+
+/// The client that answers in the place of the pager, and says that it shows form questions.
+async fn other_client(h: &Harness) -> ZycodeClient {
+    let phone = ZycodeClient::connect_home(&h.home, "phone")
+        .await
+        .expect("connect the other client");
+    phone
+        .declare_capabilities(ClientCapabilitiesRequest { questions: true })
+        .await
+        .expect("declare questions");
+    phone
+}
+
+fn yes(session_id: &str, request_id: &str) -> QuestionRespondRequest {
+    QuestionRespondRequest {
+        session_id: session_id.to_owned(),
+        request_id: request_id.to_owned(),
+        result: json!({"action": "accept", "content": {"q1": "Yes"}}),
+    }
+}
+
+#[tokio::test]
+async fn a_form_question_that_another_client_answers_is_taken_back() {
+    let mut h = Harness::start().await;
+    h.pager.hold_questions();
+    let id = h.new_session("form-elsewhere").await;
+    let phone = other_client(&h).await;
+    let request = acp::PromptRequest::new(
+        id.clone(),
+        vec![acp::ContentBlock::Text(acp::TextContent::new(
+            "/ask Ship it?",
+        ))],
+    );
+    let backend = h.backend.clone();
+    let turn = tokio::spawn(async move { backend.prompt(request).await });
+    let shown = h.pager.wait_for("held form ").await;
+    assert_eq!(h.pager.questions_open(), [true]);
+    let open = phone.list_questions(&id).await.expect("open questions");
+    assert_eq!(open.len(), 1, "{open:#?}");
+    let call = open[0].params["toolCallId"].as_str().expect("tool call");
+    assert!(shown.contains(call), "{shown}");
+
+    let answer = phone
+        .respond_question(yes(&id, &open[0].request_id))
+        .await
+        .expect("answer of the other client");
+
+    assert!(answer.claimed);
+    // The question view has the name of the tool call.
+    let told = h.pager.wait_for(QUESTIONS_WITHDRAWN).await;
+    assert!(told.contains(&id) && told.contains(call), "{told}");
+    assert_eq!(h.pager.questions_open(), [false]);
+    let answer = tokio::time::timeout(WAIT, turn)
+        .await
+        .expect("the turn did not end")
+        .expect("join")
+        .expect("prompt");
+    assert_eq!(answer.stop_reason, acp::StopReason::EndTurn);
+    h.pager.wait_for("text The user answered \"Yes\".").await;
+}
+
+/// The user quits `zypi` and answers in the desktop app: a quit is no answer.
+#[tokio::test]
+async fn a_quit_leaves_an_open_form_question_to_the_other_clients() {
+    let mut h = Harness::start().await;
+    h.pager.hold_questions();
+    let id = h.new_session("form-quit").await;
+    let phone = other_client(&h).await;
+    let request = acp::PromptRequest::new(
+        id.clone(),
+        vec![acp::ContentBlock::Text(acp::TextContent::new(
+            "/ask Ship it?",
+        ))],
+    );
+    let backend = h.backend.clone();
+    tokio::spawn(async move { backend.prompt(request).await });
+    h.pager.wait_for("held form ").await;
+    let open = phone.list_questions(&id).await.expect("open questions");
+    assert_eq!(open.len(), 1, "{open:#?}");
+
+    // The event loop of the pager ends first, with its questions; then the backend.
+    drop(h.pager.held.lock().unwrap().take());
+    h.backend.detach_all().await;
+
+    let answer = phone
+        .respond_question(yes(&id, &open[0].request_id))
+        .await
+        .expect("answer of the other client");
+    assert!(answer.claimed, "the quit answered the question");
+}
+
+/// The daemon that asked is gone, and the new one does not know the question.
+#[tokio::test]
+async fn a_form_question_that_the_daemon_does_not_have_is_taken_back() {
+    let mut h = Harness::start().await;
+    h.pager.hold_questions();
+    let id = h.new_session("form-gone").await;
+    let phone = other_client(&h).await;
+    let foreign = id.clone();
+    let turn = tokio::spawn(async move {
+        let _ = phone
+            .prompt_with_attachments(&foreign, "/ask Ship it?", Vec::new())
+            .await;
+    });
+    h.pager.wait_for("held form ").await;
+
+    h.api.cut();
+    h.server.take().expect("the daemon runs").shutdown().await;
+    h.server = Some(
+        DaemonServer::start(config(&h.home))
+            .await
+            .expect("start the daemon again"),
+    );
+
+    h.pager.wait_for(RESYNC_END).await;
+    let told = h.pager.wait_for(QUESTIONS_WITHDRAWN).await;
+    assert!(told.contains(&id), "{told}");
+    assert_eq!(h.pager.questions_open(), [false]);
+    turn.abort();
+}
+
+#[tokio::test]
 async fn a_form_question_goes_to_the_pager_and_its_answer_to_the_daemon() {
     let mut h = Harness::start().await;
     let id = h.new_session("attach-question").await;
@@ -487,6 +795,36 @@ async fn a_hole_in_the_event_numbers_attaches_again_after_the_last_event() {
     assert!(again[0].after_seq.is_some_and(|seq| seq > 0), "{again:#?}");
     assert!(again[0].last_epoch.is_some(), "{again:#?}");
     h.pager.wait_for("text mock-echo: hello").await;
+}
+
+/// `zycode-client` ends the event stream of a pump that fell too far behind and keeps the
+/// connection. The pump attaches again on it, and the turn goes on.
+#[tokio::test]
+async fn an_event_stream_that_ends_attaches_again_on_the_same_connection() {
+    let mut h = Harness::start().await;
+    let id = h.new_session("attach-full").await;
+    let first_attaches = h.api.attaches.lock().unwrap().len();
+    let connection = h.api.generation();
+
+    h.api.full.store(true, Ordering::SeqCst);
+    let answer = h.prompt(&id, "hello").await;
+
+    assert_eq!(answer.stop_reason, acp::StopReason::EndTurn);
+    h.pager.wait_for("text mock-echo: hello").await;
+    assert_eq!(
+        h.pager.count("text mock-echo: hello"),
+        1,
+        "{:#?}",
+        h.pager.seen()
+    );
+    let attaches = h.api.attaches.lock().unwrap().clone();
+    assert_eq!(attaches.len(), first_attaches + 1, "{attaches:#?}");
+    assert!(
+        attaches[first_attaches]
+            .after_seq
+            .is_some_and(|seq| seq > 0)
+    );
+    assert_eq!(h.api.generation(), connection, "the connection was good");
 }
 
 #[tokio::test]
@@ -585,7 +923,8 @@ async fn the_pager_gets_the_end_of_its_turn_after_it_handled_the_turn_events() {
         translator: Translator::new("s1"),
         epoch: None,
         last_seq: 0,
-        asked: HashSet::new(),
+        asked: HashMap::new(),
+        asked_forms: HashMap::new(),
         own: VecDeque::new(),
         advertised: true,
         commands,
