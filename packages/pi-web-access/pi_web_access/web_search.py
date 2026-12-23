@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import BaseModel, Field
 
 from pi_agent_core.coding_tools.blocks import BLOCK_MAX_ROWS, block_cell, site_of
 from pi_agent_core.types import AgentToolResult
 
+if TYPE_CHECKING:
+    from pi_agent_core.extensions.types import ToolDefinition
+    from pi_web_access.providers.brave import SearchResult
+
+
+class _SearchProvider(Protocol):
+    async def search(self, query: str, max_results: int) -> list[SearchResult]: ...
+
 
 class WebSearchParams(BaseModel):
     query: str = Field(description="The search query")
     provider: str | None = Field(
         default=None,
-        description="Search provider: 'brave', 'tavily', or 'searxng'. Auto-detected if omitted.",
+        description="Search provider: 'brave', 'tavily', 'searxng', or 'ateve' (explicit only).",
     )
     max_results: int = Field(
         default=5,
@@ -57,6 +65,12 @@ async def web_search_execute(
     if provider_name:
         if provider_name == "brave":
             credential = os.environ.get("BRAVE_API_KEY", "")
+        elif provider_name == "ateve":
+            credential = os.environ.get("ATEVE_API_KEY", "").strip()
+            if not credential:
+                return AgentToolResult(
+                    content=[{"type": "text", "text": "Set ATEVE_API_KEY to use Ateve search."}]
+                )
         elif provider_name == "tavily":
             credential = os.environ.get("TAVILY_API_KEY", "")
         elif provider_name == "searxng":
@@ -83,11 +97,16 @@ async def web_search_execute(
             ]
         )
 
+    provider: _SearchProvider
     try:
         if provider_name == "brave":
             from pi_web_access.providers.brave import BraveProvider
 
             provider = BraveProvider(credential)
+        elif provider_name == "ateve":
+            from pi_web_access.providers.ateve import AteveProvider
+
+            provider = AteveProvider(credential)
         elif provider_name == "tavily":
             from pi_web_access.providers.tavily import TavilyProvider
 
@@ -146,13 +165,13 @@ def _results_table(results: list[Any]) -> dict[str, Any]:
     return table
 
 
-def create_web_search_tool() -> dict[str, Any]:
-    """Return a ToolDefinition-compatible dict for the web_search tool."""
+def create_web_search_tool() -> ToolDefinition:
+    """Return the tool definition for the web_search tool."""
     from pi_agent_core.extensions.types import ToolDefinition
 
     return ToolDefinition(
         name="web_search",
-        description="Search the web for real-time information using Brave, Tavily, or SearXNG",
+        description="Search the web using Brave, Tavily, SearXNG, or Ateve",
         parameters=WebSearchParams,
         execute=web_search_execute,
         label="Web Search",

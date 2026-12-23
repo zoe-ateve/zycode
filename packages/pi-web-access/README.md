@@ -18,6 +18,10 @@ Set one of these environment variables:
 - `TAVILY_API_KEY` — Tavily Search API key
 - `SEARXNG_URL` — SearXNG instance URL
 
+For [Ateve](https://docs.ateve.ai/search/search-api-guide), set `ATEVE_API_KEY` and pass
+`provider="ateve"` to `web_search`. This sends the query and result limit to Ateve with
+a versioned `ateve-zycode` User-Agent. It does not change auto-detection.
+
 ## Tools
 
 - **web_search** — Search the web for real-time information
