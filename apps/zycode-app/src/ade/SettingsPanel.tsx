@@ -1,9 +1,11 @@
 import { colorScheme, effect, Scroll, signal, Text, View } from "nsh";
-import { Button, Collapsible, Input } from "nsh/base";
+import { Button, Collapsible } from "nsh/base";
+import { ThemedInput } from "./ThemedInput";
 import type { TranslationKey } from "nsh/i18n";
 import { type LocalePref, resolvedLocaleName, t } from "./i18n";
 import { AppIcon, type IconName } from "./icons";
 import type { AdeStore, ColorSchemePref } from "./store";
+import { AppTooltip } from "./tooltip";
 import type { Updater } from "./updater";
 import { UpdateSettingsCard } from "./UpdatePanel";
 import type {
@@ -93,6 +95,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
   const primaryTimeoutError = signal<string | null>(null);
   const extraTimeoutError = signal<string | null>(null);
   const secretEnvName = signal("");
+  const confirmDeleteSecret = signal<string | null>(null);
   const secretEnvValue = signal("");
 
   // MCP form state
@@ -718,6 +721,8 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                 </Text>
                 <Button
                   testID="settings-reload-config-btn"
+                  accessibilityLabel={t("settings.models.reload")}
+                  tooltip={<AppTooltip label={t("settings.models.reload")} />}
                   disabled={!store.connected()}
                   onPress={() => {
                     primaryTimeoutError.set(null);
@@ -725,10 +730,9 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     void store.refreshFullConfig();
                     store.refreshEnvInfo();
                   }}
-                  class="min-h-7 flex-row items-center justify-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 hover:bg-accent disabled:opacity-50"
+                  class="min-h-7 min-w-7 items-center justify-center rounded-md border border-border bg-background px-1.5 py-1 hover:bg-accent disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <AppIcon name="refresh-cw" size={12} class="tint-foreground" />
-                  <Text class="text-xs text-foreground">{t("settings.models.reload")}</Text>
                 </Button>
               </View>
               <View class="flex-row flex-wrap gap-3">
@@ -736,9 +740,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                   <Text class="text-xs font-medium text-muted-foreground">
                     {t("settings.models.provider")}
                   </Text>
-                  <Input
-                    autoCapitalize="none"
-                    autoCorrect={false}
+                  <ThemedInput
                     testID="settings-primary-provider-input"
                     value={primaryProvider()}
                     placeholder={t("settings.models.providerPlaceholder")}
@@ -750,9 +752,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                   <Text class="text-xs font-medium text-muted-foreground">
                     {t("settings.models.primaryModelId")}
                   </Text>
-                  <Input
-                    autoCapitalize="none"
-                    autoCorrect={false}
+                  <ThemedInput
                     testID="settings-primary-model-input"
                     value={primaryModelId()}
                     placeholder={t("settings.models.primaryModelPlaceholder")}
@@ -766,9 +766,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                   <Text class="text-xs font-medium text-muted-foreground">
                     {t("settings.models.apiKeyEnvVar")}
                   </Text>
-                  <Input
-                    autoCapitalize="none"
-                    autoCorrect={false}
+                  <ThemedInput
                     testID="settings-primary-env-input"
                     value={primaryKeyEnv()}
                     placeholder="API_KEY_ENV"
@@ -780,9 +778,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                   <Text class="text-xs font-medium text-muted-foreground">
                     {t("settings.models.contextWindow")}
                   </Text>
-                  <Input
-                    autoCapitalize="none"
-                    autoCorrect={false}
+                  <ThemedInput
                     testID="settings-primary-window-input"
                     value={primaryWindow()}
                     placeholder="context_window"
@@ -794,9 +790,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                   <Text class="text-xs font-medium text-muted-foreground">
                     {t("settings.models.streamTimeout")}
                   </Text>
-                  <Input
-                    autoCapitalize="none"
-                    autoCorrect={false}
+                  <ThemedInput
                     testID="settings-primary-timeout-input"
                     value={primaryTimeout()}
                     placeholder={t("settings.models.streamTimeoutPlaceholder")}
@@ -813,9 +807,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                   {t("settings.models.baseUrl")}
                 </Text>
                 <View class="flex-row flex-wrap items-center gap-2">
-                  <Input
-                    autoCapitalize="none"
-                    autoCorrect={false}
+                  <ThemedInput
                     testID="settings-primary-baseurl-input"
                     value={primaryBaseUrl()}
                     placeholder={t("settings.models.baseUrlPlaceholder")}
@@ -859,11 +851,12 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                       {`${m.provider ?? t("settings.models.inherit")}/${m.id}${m.api_key_env ? ` (${m.api_key_env})` : ""}${m.base_url ? ` · ${m.base_url}` : ""}${m.stream_chunk_timeout_seconds !== undefined && m.stream_chunk_timeout_seconds !== null ? ` · timeout=${m.stream_chunk_timeout_seconds}s` : ""}`}
                     </Text>
                     <Button
+                      accessibilityLabel={t("common.remove")}
+                      tooltip={<AppTooltip label={t("common.remove")} />}
                       onPress={() => void handleRemoveExtraModel(idx)}
-                      class="shrink-0 flex-row items-center gap-1 rounded border border-border bg-card px-2 py-0.5 hover:bg-accent"
+                      class="shrink-0 min-h-6 min-w-6 items-center justify-center rounded border border-border bg-card px-1 py-0.5 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
                     >
-                      <AppIcon name="trash-2" size={11} class="tint-destructive" />
-                      <Text class="text-xs text-destructive">{t("common.remove")}</Text>
+                      <AppIcon name="trash-2" size={12} class="tint-destructive" />
                     </Button>
                   </View>
                 ))}
@@ -872,9 +865,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     <Text class="text-xs font-medium text-muted-foreground">
                       {t("settings.models.extraModelId")}
                     </Text>
-                    <Input
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                    <ThemedInput
                       testID="settings-extra-model-id-input"
                       value={extraModelId()}
                       placeholder={t("settings.models.extraModelPlaceholder")}
@@ -886,9 +877,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     <Text class="text-xs font-medium text-muted-foreground">
                       {t("settings.models.provider")}
                     </Text>
-                    <Input
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                    <ThemedInput
                       testID="settings-extra-model-provider-input"
                       value={extraModelProvider()}
                       placeholder={t("settings.models.extraProviderPlaceholder")}
@@ -900,9 +889,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     <Text class="text-xs font-medium text-muted-foreground">
                       {t("settings.models.apiKeyEnvVar")}
                     </Text>
-                    <Input
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                    <ThemedInput
                       testID="settings-extra-model-env-input"
                       value={extraModelKeyEnv()}
                       placeholder={t("settings.models.extraEnvPlaceholder")}
@@ -916,9 +903,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     <Text class="text-xs font-medium text-muted-foreground">
                       {t("settings.models.baseUrl")}
                     </Text>
-                    <Input
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                    <ThemedInput
                       testID="settings-extra-model-baseurl-input"
                       value={extraModelBaseUrl()}
                       placeholder={t("settings.models.baseUrlPlaceholder")}
@@ -930,9 +915,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     <Text class="text-xs font-medium text-muted-foreground">
                       {t("settings.models.chunkTimeout")}
                     </Text>
-                    <Input
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                    <ThemedInput
                       testID="settings-extra-model-timeout-input"
                       value={extraModelTimeout()}
                       placeholder={t("settings.models.chunkTimeoutPlaceholder")}
@@ -978,14 +961,44 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                         : t("settings.models.secretMissing", { env: s.env_name })}
                     </Text>
                     {s.configured ? (
-                      <Button
-                        testID={`settings-secret-delete-${s.env_name}`}
-                        onPress={() => void store.deleteSecret(s.env_name)}
-                        class="shrink-0 flex-row items-center gap-1 rounded border border-border bg-card px-2 py-0.5 hover:bg-accent"
-                      >
-                        <AppIcon name="trash-2" size={11} class="tint-destructive" />
-                        <Text class="text-xs text-destructive">{t("common.delete")}</Text>
-                      </Button>
+                      confirmDeleteSecret() === s.env_name ? (
+                        <View class="shrink-0 flex-row items-center gap-1.5">
+                          <Text class="text-xs text-destructive">
+                            {t("settings.models.confirmDeleteSecret")}
+                          </Text>
+                          <Button
+                            testID={`settings-secret-delete-confirm-${s.env_name}`}
+                            onPress={() => {
+                              confirmDeleteSecret.set(null);
+                              void store.deleteSecret(s.env_name);
+                            }}
+                            class="min-h-6 rounded bg-destructive px-2 py-0.5 hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            <Text class="text-xs font-medium text-destructive-foreground">
+                              {t("common.delete")}
+                            </Text>
+                          </Button>
+                          <Button
+                            testID={`settings-secret-delete-cancel-${s.env_name}`}
+                            onPress={() => confirmDeleteSecret.set(null)}
+                            class="min-h-6 rounded border border-border bg-card px-2 py-0.5 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            <Text class="text-xs font-medium text-foreground">
+                              {t("common.cancel")}
+                            </Text>
+                          </Button>
+                        </View>
+                      ) : (
+                        <Button
+                          testID={`settings-secret-delete-${s.env_name}`}
+                          accessibilityLabel={t("common.delete")}
+                          tooltip={<AppTooltip label={t("common.delete")} />}
+                          onPress={() => confirmDeleteSecret.set(s.env_name)}
+                          class="shrink-0 min-h-6 min-w-6 items-center justify-center rounded border border-border bg-card px-1 py-0.5 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <AppIcon name="trash-2" size={12} class="tint-destructive" />
+                        </Button>
+                      )
                     ) : null}
                   </View>
                 ))}
@@ -994,9 +1007,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     <Text class="text-xs font-medium text-muted-foreground">
                       {t("settings.models.envVarName")}
                     </Text>
-                    <Input
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                    <ThemedInput
                       testID="settings-secret-env-input"
                       value={secretEnvName()}
                       placeholder={t("settings.models.envVarPlaceholder")}
@@ -1008,9 +1019,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     <Text class="text-xs font-medium text-muted-foreground">
                       {t("settings.models.secretValue")}
                     </Text>
-                    <Input
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                    <ThemedInput
                       testID="settings-secret-val-input"
                       value={secretEnvValue()}
                       masked
@@ -1081,11 +1090,12 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     </Text>
                   </Button>
                   <Button
+                    accessibilityLabel={t("common.remove")}
+                    tooltip={<AppTooltip label={t("common.remove")} />}
                     onPress={() => void handleRemoveMcp(srv.name)}
-                    class="min-h-7 flex-row items-center justify-center gap-1 rounded border border-border bg-card px-2 py-0.5"
+                    class="min-h-7 min-w-7 items-center justify-center rounded border border-border bg-card px-1.5 py-0.5 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    <AppIcon name="trash-2" size={11} class="tint-destructive" />
-                    <Text class="text-xs text-destructive">{t("common.remove")}</Text>
+                    <AppIcon name="trash-2" size={12} class="tint-destructive" />
                   </Button>
                 </View>
               </View>
@@ -1097,9 +1107,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                   <Text class="text-xs font-medium text-muted-foreground">
                     {t("settings.mcp.serverName")}
                   </Text>
-                  <Input
-                    autoCapitalize="none"
-                    autoCorrect={false}
+                  <ThemedInput
                     testID="settings-mcp-name-input"
                     value={mcpName()}
                     placeholder={t("settings.mcp.serverNamePlaceholder")}
@@ -1142,9 +1150,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                       ? t("settings.mcp.command")
                       : t("settings.mcp.endpointUrl")}
                   </Text>
-                  <Input
-                    autoCapitalize="none"
-                    autoCorrect={false}
+                  <ThemedInput
                     testID="settings-mcp-target-input"
                     value={mcpTarget()}
                     placeholder={
@@ -1163,9 +1169,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     <Text class="text-xs font-medium text-muted-foreground">
                       {t("settings.mcp.args")}
                     </Text>
-                    <Input
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                    <ThemedInput
                       testID="settings-mcp-args-input"
                       value={mcpArgs()}
                       placeholder={t("settings.mcp.argsPlaceholder")}
@@ -1225,9 +1229,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
             </View>
 
             <View class="flex-row flex-wrap gap-2">
-              <Input
-                autoCapitalize="none"
-                autoCorrect={false}
+              <ThemedInput
                 testID="settings-skills-paths-input"
                 value={skillsPathsDraft()}
                 placeholder={t("settings.skills.pathsPlaceholder")}
@@ -1393,9 +1395,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                 <Text class="text-xs font-medium text-foreground">
                   {t("settings.cu.maxShots")}
                 </Text>
-                <Input
-                  autoCapitalize="none"
-                  autoCorrect={false}
+                <ThemedInput
                   testID="settings-cu-max-shots-input"
                   accessibilityLabel={t("settings.cu.maxShotsA11y")}
                   value={cuMaxScreenshots()}
@@ -1433,9 +1433,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                   <Text class="text-xs font-medium text-foreground">
                     {t("settings.cu.manifestPath")}
                   </Text>
-                  <Input
-                    autoCapitalize="none"
-                    autoCorrect={false}
+                  <ThemedInput
                     testID="settings-cu-manifest-input"
                     accessibilityLabel={t("settings.cu.manifestA11y")}
                     value={cuManifest()}
@@ -1484,9 +1482,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     <Text class="text-xs font-medium text-foreground">
                       {t("settings.cu.commandPath")}
                     </Text>
-                    <Input
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                    <ThemedInput
                       testID="settings-cu-command-input"
                       accessibilityLabel={t("settings.cu.commandPathA11y")}
                       value={cuCommand()}
@@ -1500,9 +1496,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                     <Text class="text-xs font-medium text-foreground">
                       {t("settings.cu.socket")}
                     </Text>
-                    <Input
-                      autoCapitalize="none"
-                      autoCorrect={false}
+                    <ThemedInput
                       testID="settings-cu-socket-input"
                       accessibilityLabel={t("settings.cu.socketA11y")}
                       value={cuSocket()}
@@ -1581,9 +1575,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                       <Text class="text-xs font-medium text-foreground">
                         {t("settings.cu.startupTimeout")}
                       </Text>
-                      <Input
-                        autoCapitalize="none"
-                        autoCorrect={false}
+                      <ThemedInput
                         testID="settings-cu-startup-timeout-input"
                         accessibilityLabel={t("settings.cu.startupTimeoutA11y")}
                         value={cuStartupTimeout()}
@@ -1596,9 +1588,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                       <Text class="text-xs font-medium text-foreground">
                         {t("settings.cu.callTimeout")}
                       </Text>
-                      <Input
-                        autoCapitalize="none"
-                        autoCorrect={false}
+                      <ThemedInput
                         testID="settings-cu-call-timeout-input"
                         accessibilityLabel={t("settings.cu.callTimeoutA11y")}
                         value={cuCallTimeout()}
@@ -1660,13 +1650,12 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
               </Button>
               <Button
                 testID="settings-cu-reset-btn"
+                accessibilityLabel={t("settings.cu.resetBtn")}
+                tooltip={<AppTooltip label={t("settings.cu.resetBtn")} />}
                 onPress={() => syncComputerUseForm(DEFAULT_COMPUTER_USE_CONFIG)}
-                class="min-h-8 flex-row items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-3 py-1.5 hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+                class="min-h-8 min-w-8 items-center justify-center rounded-lg border border-border bg-background px-2 py-1.5 hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <AppIcon name="undo-2" size={12} class="tint-foreground" />
-                <Text class="text-xs font-medium text-foreground">
-                  {t("settings.cu.resetBtn")}
-                </Text>
+                <AppIcon name="undo-2" size={13} class="tint-foreground" />
               </Button>
             </View>
           </View>
@@ -1743,9 +1732,7 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
               </View>
               <View class="flex-row flex-wrap items-center gap-2">
                 <Text class="text-xs text-foreground">{t("settings.daemon.idleTimeout")}</Text>
-                <Input
-                  autoCapitalize="none"
-                  autoCorrect={false}
+                <ThemedInput
                   testID="settings-daemon-idle-input"
                   value={daemonIdleDraft()}
                   placeholder="1800"
@@ -1768,13 +1755,12 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
               <View class="flex-row flex-wrap gap-2">
                 <Button
                   testID="settings-refresh-status-btn"
+                  accessibilityLabel={t("settings.daemon.refreshStatus")}
+                  tooltip={<AppTooltip label={t("settings.daemon.refreshStatus")} />}
                   onPress={() => void store.refreshDaemonStatus()}
-                  class="min-h-8 flex-row items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-3 py-1.5 hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
+                  class="min-h-8 min-w-8 items-center justify-center rounded-lg border border-border bg-background px-2 py-1.5 hover:bg-accent active:opacity-80 focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <AppIcon name="refresh-cw" size={12} class="tint-foreground" />
-                  <Text class="text-xs font-medium text-foreground">
-                    {t("settings.daemon.refreshStatus")}
-                  </Text>
+                  <AppIcon name="refresh-cw" size={13} class="tint-foreground" />
                 </Button>
                 <Button
                   testID="settings-drain-btn"
