@@ -151,6 +151,15 @@ async def web_search_execute(
             },
         )
     except Exception as e:
+        if provider_name == "ateve":
+            import httpx
+
+            message = "Ateve search failed"
+            if isinstance(e, httpx.HTTPStatusError):
+                message += f" (HTTP {e.response.status_code})"
+            elif isinstance(e, ValueError):
+                message = "Invalid Ateve search response"
+            return AgentToolResult(content=[{"type": "text", "text": message}])
         return AgentToolResult(
             content=[{"type": "text", "text": f"Search failed ({provider_name}): {e}"}]
         )

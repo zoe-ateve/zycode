@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 import httpx
 
 from pi_web_access.providers.brave import SearchResult
@@ -32,16 +34,36 @@ class AteveProvider:
             payload = response.json()
 
         hits = payload.get("results") if isinstance(payload, dict) else None
-        if not isinstance(hits, list):
+        if not isinstance(hits, list) or payload.get("error"):
             raise ValueError("Invalid Ateve search response")
-        return [
-            SearchResult(
-                title=str(hit.get("title") or hit["url"]),
-                url=hit["url"],
-                snippet=str(hit.get("snippet") or ""),
+        results = []
+        for hit in hits:
+            if not isinstance(hit, dict) or not _safe_url(hit.get("url")):
+                continue
+            if self.api_key in hit["url"]:
+                continue
+            results.append(
+                SearchResult(
+                    title=str(hit.get("title") or hit["url"]).replace(self.api_key, "[redacted]"),
+                    url=hit["url"],
+                    snippet=str(hit.get("snippet") or "").replace(self.api_key, "[redacted]"),
+                )
             )
-            for hit in hits[:limit]
-            if isinstance(hit, dict)
-            and isinstance(hit.get("url"), str)
-            and hit["url"].startswith(("http://", "https://"))
-        ]
+            if len(results) >= limit:
+                break
+        return results
+
+
+def _safe_url(value: object) -> bool:
+    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 or c == "\\" for c in value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        return (
+            parsed.scheme in ("http", "https")
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.port != 0
+        )
+    except ValueError:
+        return False

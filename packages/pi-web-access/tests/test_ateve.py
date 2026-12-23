@@ -53,3 +53,37 @@ async def test_missing_key_never_falls_back(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("BRAVE_API_KEY", "other")
     result = await web_search_execute("test", WebSearchParams(query="docs", provider="ateve"))
     assert "ATEVE_API_KEY" in result.content[0]["text"]
+
+
+@pytest.mark.parametrize("status", [401, 429, 503, 200, 0])
+async def test_errors_hide_credentials(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    monkeypatch.setenv("ATEVE_API_KEY", "fixture")
+
+    async def send(
+        _client: httpx.AsyncClient, request: httpx.Request, **kwargs: object
+    ) -> httpx.Response:
+        if not status:
+            raise httpx.ConnectError("Bearer fixture")
+        return httpx.Response(status, request=request, content=b"Bearer fixture")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    result = await web_search_execute("t", WebSearchParams(query="docs", provider="ateve"))
+    text = result.content[0]["text"]
+    assert "fixture" not in text and "Ateve" in text
+    if status >= 400:
+        assert str(status) in text
+
+
+async def test_filter_before_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ATEVE_API_KEY", "fixture")
+
+    async def send(
+        _client: httpx.AsyncClient, request: httpx.Request, **kwargs: object
+    ) -> httpx.Response:
+        urls = ["file:///a", "https://", "https://user:pass@example.org", "https://example.org"]
+        return httpx.Response(200, request=request, json={"results": [{"url": u} for u in urls]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    args = WebSearchParams(query="docs", provider="ateve", max_results=1)
+    result = await web_search_execute("t", args)
+    assert "https://example.org" in result.content[0]["text"]
