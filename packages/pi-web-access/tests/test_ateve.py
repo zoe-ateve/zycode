@@ -35,6 +35,19 @@ async def test_explicit_ateve(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "Example" in result.content[0]["text"]
 
 
+async def test_auto_detect_uses_ateve_only_after_existing_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.delenv("SEARXNG_URL", raising=False)
+    monkeypatch.setenv("ATEVE_API_KEY", " fixture ")
+    assert _detect_provider() == ("ateve", "fixture")
+
+    monkeypatch.setenv("BRAVE_API_KEY", "other")
+    assert _detect_provider() == ("brave", "other")
+
+
 async def test_missing_key_never_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ATEVE_API_KEY", raising=False)
     monkeypatch.setenv("BRAVE_API_KEY", "other")

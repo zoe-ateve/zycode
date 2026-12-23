@@ -17,10 +17,7 @@ Set one of these environment variables:
 - `BRAVE_API_KEY` — Brave Search API key
 - `TAVILY_API_KEY` — Tavily Search API key
 - `SEARXNG_URL` — SearXNG instance URL
-
-For [Ateve](https://docs.ateve.ai/search/search-api-guide), set `ATEVE_API_KEY` and pass
-`provider="ateve"` to `web_search`. This sends the query and result limit to Ateve with
-a versioned `ateve-zycode` User-Agent. It does not change auto-detection.
+- `ATEVE_API_KEY` — [Ateve Search](https://docs.ateve.ai/search/search-api-guide) API key (1,000 free requests/day at [ateve.ai/keys](https://ateve.ai/keys)); auto-detected if no earlier provider is configured, or select explicitly with `provider="ateve"`
 
 ## Tools
 

@@ -23,7 +23,9 @@ class WebSearchParams(BaseModel):
     query: str = Field(description="The search query")
     provider: str | None = Field(
         default=None,
-        description="Search provider: 'brave', 'tavily', 'searxng', or 'ateve' (explicit only).",
+        description=(
+            "Search provider: 'brave', 'tavily', 'searxng', or 'ateve'. Auto-detected if omitted."
+        ),
     )
     max_results: int = Field(
         default=5,
@@ -49,6 +51,10 @@ def _detect_provider() -> tuple[str, str]:
     searxng_url = os.environ.get("SEARXNG_URL")
     if searxng_url:
         return "searxng", searxng_url
+
+    ateve_key = os.environ.get("ATEVE_API_KEY", "").strip()
+    if ateve_key:
+        return "ateve", ateve_key
 
     return "", ""
 
@@ -91,7 +97,8 @@ async def web_search_execute(
                         "No search provider configured. Set one of these environment variables:\n"
                         "  BRAVE_API_KEY   — Brave Search API key\n"
                         "  TAVILY_API_KEY  — Tavily Search API key\n"
-                        "  SEARXNG_URL     — SearXNG instance URL (e.g. http://localhost:8080)"
+                        "  SEARXNG_URL     — SearXNG instance URL (e.g. http://localhost:8080)\n"
+                        "  ATEVE_API_KEY   — Ateve Search API key (https://ateve.ai/keys)"
                     ),
                 }
             ]
