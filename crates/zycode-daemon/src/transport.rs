@@ -703,6 +703,7 @@ async fn handle_handshake(
         protocol_version: PROTOCOL_VERSION.to_owned(),
         compatible,
         engine_default: state.default_engine_name().to_owned(),
+        rust_available: state.rust_available(),
         client_scope: if remote {
             CLIENT_SCOPE_REMOTE
         } else {
@@ -959,6 +960,20 @@ async fn dispatch_authenticated(
             state
                 .session_context(&parsed.session_id, parsed.count)
                 .await
+        }
+
+        methods::SESSION_MCP_APP_OPEN => {
+            let parsed: zycode_protocol::McpAppOpenRequest = parse_params(req.params)?;
+            let opened = state.open_mcp_app(&parsed).await?;
+            Ok(serde_json::to_value(opened).unwrap())
+        }
+
+        methods::SESSION_MCP_APP_CLOSE => {
+            let parsed: zycode_protocol::McpAppCloseRequest = parse_params(req.params)?;
+            let closed = state
+                .close_mcp_app(&parsed.session_id, &parsed.app_id)
+                .await?;
+            Ok(json!({ "closed": closed }))
         }
 
         methods::SESSION_STEER => {

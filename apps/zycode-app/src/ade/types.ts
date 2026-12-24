@@ -145,6 +145,13 @@ export interface SubagentUsageEntry {
   costTotal?: number | null;
 }
 
+/** The page of a tool of an MCP server (MCP Apps, ACP extension X17). */
+export interface McpAppRef {
+  server: string;
+  tool: string;
+  resourceUri: string;
+}
+
 export interface ToolCallRecord {
   tool_call_id: string;
   title: string;
@@ -159,6 +166,8 @@ export interface ToolCallRecord {
   progress?: ToolProgress | null;
   /** The last result blocks of the call (ACP extension X15). */
   blocks?: ResultBlock[] | null;
+  /** The page of the call, when its MCP server has one (ACP extension X17). */
+  mcp_app?: McpAppRef | null;
   /** Bounded live sub-agent event stream retained in memory by daemon (ACP extension X16). */
   subagent_events?: SubagentEvent[];
   /** Cumulative per-`(actor, taskId)` usage retained outside the bounded event ring. */
@@ -301,6 +310,7 @@ export type SessionEventKind =
   | { type: "tool_update"; tool_call_id: string; chunk: string }
   | { type: "tool_progress"; tool_call_id: string; progress?: ToolProgress | null }
   | { type: "tool_blocks"; tool_call_id: string; blocks: ResultBlock[] }
+  | { type: "tool_mcp_app"; tool_call_id: string; app: McpAppRef }
   | { type: "subagent_events"; tool_call_id: string; events: SubagentEvent[] }
   | {
       type: "tool_end";
@@ -379,7 +389,10 @@ export interface HandshakeResponse {
   daemon_version: string;
   protocol_version: string;
   compatible: boolean;
+  /** The engine of the sessions that this app opens, not the default of the daemon. */
   engine_default: string;
+  /** The app wants `rust`, and the daemon found no `pi-rust`: its sessions run on `python`. */
+  rust_missing?: boolean;
 }
 
 export interface DaemonStatusResponse {

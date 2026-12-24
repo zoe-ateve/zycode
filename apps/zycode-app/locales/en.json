@@ -390,6 +390,17 @@
       "send": "Send answer",
       "skip": "Skip"
     },
+    "mcpApp": {
+      "from": "Interactive view from %{server}",
+      "open": "Open view",
+      "close": "Close view",
+      "opening": "Opening the view…",
+      "inBrowser": "The view is open in your browser.",
+      "gone": "This view can no longer be opened. The text of the result is still here.",
+      "failed": "The view could not be opened: %{error}",
+      "linkQuestion": "The view of %{server} wants to open this address in your browser:",
+      "linkOpen": "Open"
+    },
     "openSwarmBoard": "Open Board",
     "openSwarmSide": "Side Panel",
     "swarmPanel": {
@@ -736,6 +747,7 @@
     "cu": {
       "title": "Computer Use (cua-driver)",
       "description": "Background desktop automation via cua-driver (pi-computer-use-py). Stored in home agent.toml only and disabled by default. Observation tools send screenshots to your model provider without prompting in ask mode; session JSONL and ACP updates replace screenshots with placeholders.",
+      "pythonOnly": "Only the Python engine has Computer Use, and this app runs the Rust engine. To use it, set engine = \"python\" in [agent] of agent.toml, then open a new session.",
       "binary": "cua-driver: %{path}",
       "notFound": "not found on PATH",
       "enabled": "Enabled (requires agent session restart to apply)",

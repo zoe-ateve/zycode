@@ -67,9 +67,11 @@ pub struct DaemonConfig {
     pub ring_config: RingConfig,
     /// Use in-process [`MockWorker`] instead of spawning ACP workers.
     pub use_mock_engine: bool,
-    /// The engine of a session whose request names none (`--engine`). The warm standby
-    /// worker is one of this engine.
+    /// The engine of a session whose request names none (`--engine`).
     pub default_engine: Engine,
+    /// The engine of the warm standby worker (`--standby`; `None`: the default engine). The
+    /// desktop app asks for its own engine by name in each request, so it sets this one too.
+    pub standby_engine: Option<Engine>,
     /// Command used to spawn `pi-python` ACP workers when `use_mock_engine == false`.
     pub python_worker: PythonWorkerConfig,
     /// Command used to spawn `pi-rust` ACP workers when `use_mock_engine == false`.
@@ -93,6 +95,7 @@ impl Default for DaemonConfig {
             ring_config: RingConfig::default(),
             use_mock_engine: false,
             default_engine: Engine::default(),
+            standby_engine: None,
             python_worker: PythonWorkerConfig::discover(),
             rust_worker: PythonWorkerConfig::discover_rust(),
             ahp: None,
@@ -119,6 +122,8 @@ pub struct DaemonState {
     ring_config: RingConfig,
     use_mock_engine: bool,
     default_engine: Engine,
+    standby_engine: Engine,
+    rust_available: bool,
     python_worker: PythonWorkerConfig,
     rust_worker: PythonWorkerConfig,
     sessions: Mutex<HashMap<String, ManagedSession>>,
@@ -141,6 +146,11 @@ impl DaemonState {
         } else {
             self.default_engine.as_str()
         }
+    }
+
+    /// Whether a `pi-rust` program was found when the daemon started.
+    pub fn rust_available(&self) -> bool {
+        self.rust_available
     }
 
     fn worker_config(&self, engine: Engine) -> &PythonWorkerConfig {
@@ -175,7 +185,7 @@ impl DaemonState {
         Ok((name.to_owned(), (!self.use_mock_engine).then_some(engine)))
     }
 
-    /// Pre-warm one ACP worker process of the default engine in the background.
+    /// Pre-warm one ACP worker process of the standby engine in the background.
     pub async fn ensure_warm_standby(&self) {
         if self.use_mock_engine || self.is_shutting_down() {
             return;
@@ -184,7 +194,7 @@ impl DaemonState {
         if guard.is_some() || self.is_shutting_down() {
             return;
         }
-        let cfg = self.worker_config(self.default_engine).clone();
+        let cfg = self.worker_config(self.standby_engine).clone();
         let home = self.home.clone();
         *guard = Some(tokio::spawn(async move {
             PreparedPythonChild::spawn_standby(&cfg, &home).await
@@ -197,7 +207,7 @@ impl DaemonState {
         &self,
         engine: Engine,
     ) -> Result<PreparedPythonChild, EngineError> {
-        if engine != self.default_engine {
+        if engine != self.standby_engine {
             return PreparedPythonChild::spawn_and_initialize(
                 self.worker_config(engine),
                 &self.home,
@@ -791,6 +801,56 @@ impl DaemonState {
         })
     }
 
+    /// Open the page of a tool call of an MCP server (`X17`). `data.reason` of an error:
+    /// `app_gone` (the engine no longer has the call: the session was opened again, or many
+    /// calls came after it), `app_failed` (the server gave no page), or none.
+    pub async fn open_mcp_app(
+        &self,
+        req: &zycode_protocol::McpAppOpenRequest,
+    ) -> Result<zycode_protocol::McpAppOpenResponse, RpcError> {
+        let worker = self.clone_worker(&req.session_id).await?;
+        let with_reason = |code: i32, message: String, reason: &str| {
+            let mut error = RpcError::new(code, message);
+            error.data = Some(serde_json::json!({ "reason": reason }));
+            error
+        };
+        let opened = worker.open_mcp_app(req).await.map_err(|e| match e {
+            EngineError::Rpc { code, message } if code == error_codes::METHOD_NOT_FOUND => {
+                RpcError::new(
+                    error_codes::METHOD_NOT_FOUND,
+                    format!("this agent has no pages of MCP tools: {message}"),
+                )
+            }
+            EngineError::Rpc { code, .. } if code == error_codes::INVALID_PARAMS => with_reason(
+                error_codes::INVALID_PARAMS,
+                "the page of this tool call can no longer be opened".to_owned(),
+                "app_gone",
+            ),
+            EngineError::Rpc { message, .. } => {
+                with_reason(error_codes::ENGINE_ERROR, message, "app_failed")
+            }
+            e => RpcError::new(error_codes::ENGINE_ERROR, e.to_string()),
+        })?;
+        // The client shows this address: it must be a page of the engine on this computer.
+        if !opened.url.starts_with("http://127.0.0.1:") {
+            return Err(with_reason(
+                error_codes::ENGINE_ERROR,
+                "the agent gave an address that is not on this computer".to_owned(),
+                "app_failed",
+            ));
+        }
+        Ok(opened)
+    }
+
+    /// Close a page of [`Self::open_mcp_app`]. `false`: it was not open.
+    pub async fn close_mcp_app(&self, session_id: &str, app_id: &str) -> Result<bool, RpcError> {
+        let worker = self.clone_worker(session_id).await?;
+        worker
+            .close_mcp_app(app_id)
+            .await
+            .map_err(|e| RpcError::new(error_codes::ENGINE_ERROR, e.to_string()))
+    }
+
     pub async fn history_page(
         &self,
         session_id: &str,
@@ -1074,6 +1134,8 @@ impl DaemonServer {
             ring_config: config.ring_config,
             use_mock_engine: config.use_mock_engine,
             default_engine: config.default_engine,
+            standby_engine: config.standby_engine.unwrap_or(config.default_engine),
+            rust_available: config.rust_worker.program_exists(),
             python_worker: config.python_worker,
             rust_worker: config.rust_worker,
             sessions: Mutex::new(HashMap::new()),

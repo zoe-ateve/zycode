@@ -128,6 +128,8 @@ fn an_event() -> impl Strategy<Value = SessionEventKind> {
             {"kind": "facts", "title": "f", "items": [{"label": "a", "value": "1"}]},
             {"kind": "files", "items": [{"path": "a.rs", "line": 3, "count": 2}], "more": 4},
         ]}))),
+        1 => tool().prop_map(|id| event(json!({"type": "tool_mcp_app", "tool_call_id": id,
+            "app": {"server": "charts", "tool": "chart", "resourceUri": "ui://charts/chart"}}))),
         2 => (tool(), prop::collection::vec(subagent_event(), 0..4)).prop_map(|(id, events)| event(
             json!({"type": "subagent_events", "tool_call_id": id, "events": events})
         )),
@@ -228,13 +230,14 @@ fn kind(event: &SessionEventKind) -> usize {
         E::TurnUsage { .. } => 18,
         E::TurnFinished { .. } => 19,
         E::Error { .. } => 20,
+        E::ToolMcpApp { .. } => 21,
         E::SessionMetaUpdated { .. }
         | E::ApprovalRequested { .. }
         | E::ApprovalResolved { .. }
         | E::Unknown => panic!("a `Step` makes this one, or the daemon never sends it: {event:?}"),
     }
 }
-const KINDS: usize = 21;
+const KINDS: usize = 22;
 
 fn config(cases: u32) -> ProptestConfig {
     let default = ProptestConfig::default();

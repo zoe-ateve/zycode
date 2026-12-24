@@ -232,6 +232,20 @@ impl PythonWorkerConfig {
         }
         program("pi-rust".to_owned())
     }
+
+    /// Whether [`Self::program`] names a file that is there: the path itself, or for a bare
+    /// name a file of that name in a folder of `PATH`. It does not start the program.
+    pub fn program_exists(&self) -> bool {
+        let program = Path::new(&self.program);
+        if program.components().count() > 1 {
+            return program.is_file();
+        }
+        let name = format!("{}{}", self.program, std::env::consts::EXE_SUFFIX);
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path)
+                .any(|dir| dir.join(&self.program).is_file() || dir.join(&name).is_file())
+        })
+    }
 }
 
 /// Only when the running executable itself lives inside `<checkout>/crates/target/<profile>/...`
@@ -371,6 +385,24 @@ impl SessionWorker {
         match self {
             Self::Python(w) => w.context_breakdown(count).await,
             Self::Mock(w) => w.context_breakdown(count).await,
+        }
+    }
+
+    /// Open the page of a tool call (`X17`). The mock engine has none.
+    pub async fn open_mcp_app(
+        &self,
+        req: &zycode_protocol::McpAppOpenRequest,
+    ) -> Result<zycode_protocol::McpAppOpenResponse, EngineError> {
+        match self {
+            Self::Python(w) => w.open_mcp_app(req).await,
+            Self::Mock(_) => Err(no_mcp_apps()),
+        }
+    }
+
+    pub async fn close_mcp_app(&self, app_id: &str) -> Result<bool, EngineError> {
+        match self {
+            Self::Python(w) => w.close_mcp_app(app_id).await,
+            Self::Mock(_) => Err(no_mcp_apps()),
         }
     }
 
@@ -745,7 +777,9 @@ impl PreparedPythonChild {
                         "_meta": {
                             "pi/capabilities": {
                                 "steer": true,
-                                "btw": true
+                                "btw": true,
+                                // X17: a local client can open the page of an MCP tool.
+                                "mcpApps": true
                             }
                         }
                     }
@@ -1480,6 +1514,40 @@ impl PythonAcpWorker {
         }
         self.request("_pi/session/context", params).await
     }
+
+    /// `_pi/session/mcp_app_open` (register `X17`).
+    pub async fn open_mcp_app(
+        &self,
+        req: &zycode_protocol::McpAppOpenRequest,
+    ) -> Result<zycode_protocol::McpAppOpenResponse, EngineError> {
+        let mut params = json!({
+            "sessionId": self.session_id,
+            "toolCallId": req.tool_call_id,
+            "browser": req.browser,
+        });
+        for (key, value) in [("theme", &req.theme), ("locale", &req.locale)] {
+            if let Some(value) = value {
+                params[key] = Value::String(value.clone());
+            }
+        }
+        let answer = self.request("_pi/session/mcp_app_open", params).await?;
+        Ok(serde_json::from_value(answer)?)
+    }
+
+    /// `_pi/session/mcp_app_close` (register `X17`). `false`: it was not open.
+    pub async fn close_mcp_app(&self, app_id: &str) -> Result<bool, EngineError> {
+        let params = json!({ "sessionId": self.session_id, "appId": app_id });
+        let answer = self.request("_pi/session/mcp_app_close", params).await?;
+        Ok(answer.get("closed").and_then(Value::as_bool) == Some(true))
+    }
+}
+
+/// The answer of an engine with no pages of MCP tools (`X17`).
+fn no_mcp_apps() -> EngineError {
+    EngineError::Rpc {
+        code: zycode_protocol::error_codes::METHOD_NOT_FOUND,
+        message: "Method not found".to_owned(),
+    }
 }
 
 fn build_acp_prompt_blocks(text: &str, attachments: &[PromptAttachment]) -> Vec<Value> {
@@ -2194,6 +2262,14 @@ async fn handle_acp_notification(
                         bus.emit(SessionEventKind::ToolBlocks {
                             tool_call_id: id.clone(),
                             blocks,
+                        })
+                        .await;
+                    }
+                    // X17: the page of an MCP tool, before the end of the call.
+                    if let Some(app) = zycode_protocol::mcp_app_from_meta(meta) {
+                        bus.emit(SessionEventKind::ToolMcpApp {
+                            tool_call_id: id.clone(),
+                            app,
                         })
                         .await;
                     }

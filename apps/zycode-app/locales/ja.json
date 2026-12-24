@@ -390,6 +390,17 @@
       "send": "回答を送信",
       "skip": "スキップ"
     },
+    "mcpApp": {
+      "from": "%{server} のインタラクティブ画面",
+      "open": "画面を開く",
+      "close": "画面を閉じる",
+      "opening": "画面を開いています…",
+      "inBrowser": "画面はブラウザーで開いています。",
+      "gone": "この画面はもう開けません。結果のテキストは残っています。",
+      "failed": "画面を開けませんでした：%{error}",
+      "linkQuestion": "%{server} の画面がブラウザーで次のアドレスを開こうとしています：",
+      "linkOpen": "開く"
+    },
     "openSwarmBoard": "ボードを開く",
     "openSwarmSide": "サイド",
     "swarmPanel": {
@@ -736,6 +747,7 @@
     "cu": {
       "title": "コンピューター操作（cua-driver）",
       "description": "cua-driver（pi-computer-use-py）によるバックグラウンドデスクトップ自動化です。ホームの agent.toml のみに保存され、既定で無効です。ask モードでは観測ツールが確認なしでスクリーンショットをモデルプロバイダーへ送信します。セッション JSONL と ACP 更新ではプレースホルダーに置換されます。",
+      "pythonOnly": "コンピューター操作は Python エンジンだけの機能で、このアプリは Rust エンジンを使用しています。使用するには agent.toml の [agent] に engine = \"python\" を設定し、新しいセッションを開いてください。",
       "binary": "cua-driver：%{path}",
       "notFound": "PATH に見つかりません",
       "enabled": "有効（反映にはエージェントセッションの再起動が必要）",

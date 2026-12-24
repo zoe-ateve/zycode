@@ -159,6 +159,7 @@ impl SessionState {
                         progress_lines: Vec::new(),
                         progress: None,
                         blocks: Vec::new(),
+                        mcp_app: None,
                         subagent_events: Vec::new(),
                         subagent_usage: Vec::new(),
                         subagent_events_dropped: 0,
@@ -207,6 +208,15 @@ impl SessionState {
                     .find(|t| t.tool_call_id == *tool_call_id)
                 {
                     rec.blocks = blocks.clone();
+                }
+            }
+            SessionEventKind::ToolMcpApp { tool_call_id, app } => {
+                if let Some(rec) = self
+                    .active_tool_calls
+                    .iter_mut()
+                    .find(|t| t.tool_call_id == *tool_call_id)
+                {
+                    rec.mcp_app = Some(app.clone());
                 }
             }
             SessionEventKind::SubagentEvents {

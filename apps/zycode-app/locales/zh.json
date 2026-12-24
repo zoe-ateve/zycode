@@ -390,6 +390,17 @@
       "send": "发送回答",
       "skip": "跳过"
     },
+    "mcpApp": {
+      "from": "来自 %{server} 的交互界面",
+      "open": "打开界面",
+      "close": "关闭界面",
+      "opening": "正在打开界面…",
+      "inBrowser": "界面已在浏览器中打开。",
+      "gone": "这个界面已无法打开，结果的文字仍在这里。",
+      "failed": "无法打开界面：%{error}",
+      "linkQuestion": "%{server} 的界面想在浏览器中打开这个地址：",
+      "linkOpen": "打开"
+    },
     "openSwarmBoard": "打开看板",
     "openSwarmSide": "侧栏",
     "swarmPanel": {
@@ -736,6 +747,7 @@
     "cu": {
       "title": "电脑操控（cua-driver）",
       "description": "通过 cua-driver（pi-computer-use-py）实现后台桌面自动化。仅保存于主目录 agent.toml 且默认关闭。ask 模式下观测工具会直接将截图发送至模型服务商且不提示；会话 JSONL 与 ACP 更新会将截图替换为占位符。",
+      "pythonOnly": "只有 Python 引擎支持电脑操控，本应用现在运行 Rust 引擎。要使用它，请在 agent.toml 的 [agent] 中设 engine = \"python\"，然后新建会话。",
       "binary": "cua-driver：%{path}",
       "notFound": "未在 PATH 中找到",
       "enabled": "已启用（需重启智能体会话生效）",

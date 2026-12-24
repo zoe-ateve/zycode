@@ -354,6 +354,7 @@ impl ZycodeClient {
                 protocol_version: String::new(),
                 compatible: false,
                 engine_default: String::new(),
+                rust_available: false,
                 client_scope: String::new(),
                 remote_always_approve: false,
             },
@@ -930,6 +931,30 @@ impl ZycodeClient {
             .and_then(Value::as_str)
             .unwrap_or("end_turn")
             .to_owned())
+    }
+
+    /// Open the page of a tool call of an MCP server (ACP `X17`). An engine without such pages
+    /// gives a `METHOD_NOT_FOUND` RPC error.
+    pub async fn open_mcp_app(
+        &self,
+        req: zycode_protocol::McpAppOpenRequest,
+    ) -> Result<zycode_protocol::McpAppOpenResponse, ClientError> {
+        self.call(methods::SESSION_MCP_APP_OPEN, serde_json::to_value(req)?)
+            .await
+    }
+
+    /// Close a page of [`Self::open_mcp_app`]. `false`: it was not open.
+    pub async fn close_mcp_app(&self, session_id: &str, app_id: &str) -> Result<bool, ClientError> {
+        let answer = self
+            .raw_call(
+                methods::SESSION_MCP_APP_CLOSE,
+                serde_json::to_value(zycode_protocol::McpAppCloseRequest {
+                    session_id: session_id.to_owned(),
+                    app_id: app_id.to_owned(),
+                })?,
+            )
+            .await?;
+        Ok(answer.get("closed").and_then(Value::as_bool) == Some(true))
     }
 
     /// The session's context, part by part (ACP `X13`). `count` is `None` or `"local"` for the
