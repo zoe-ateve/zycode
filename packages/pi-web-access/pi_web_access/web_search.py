@@ -11,7 +11,6 @@ from pi_agent_core.coding_tools.blocks import BLOCK_MAX_ROWS, block_cell, site_o
 from pi_agent_core.types import AgentToolResult
 
 if TYPE_CHECKING:
-    from pi_agent_core.extensions.types import ToolDefinition
     from pi_web_access.providers.brave import SearchResult
 
 
@@ -98,7 +97,7 @@ async def web_search_execute(
                         "  BRAVE_API_KEY   — Brave Search API key\n"
                         "  TAVILY_API_KEY  — Tavily Search API key\n"
                         "  SEARXNG_URL     — SearXNG instance URL (e.g. http://localhost:8080)\n"
-                        "  ATEVE_API_KEY   — Ateve Search API key (https://ateve.ai/keys)"
+                        "  ATEVE_API_KEY   — Ateve Search API key"
                     ),
                 }
             ]
@@ -181,13 +180,13 @@ def _results_table(results: list[Any]) -> dict[str, Any]:
     return table
 
 
-def create_web_search_tool() -> ToolDefinition:
-    """Return the tool definition for the web_search tool."""
+def create_web_search_tool() -> dict[str, Any]:
+    """Return a ToolDefinition-compatible dict for the web_search tool."""
     from pi_agent_core.extensions.types import ToolDefinition
 
     return ToolDefinition(
         name="web_search",
-        description="Search the web using Brave, Tavily, SearXNG, or Ateve",
+        description="Search the web for real-time information using Brave, Tavily, SearXNG, or Ateve",
         parameters=WebSearchParams,
         execute=web_search_execute,
         label="Web Search",

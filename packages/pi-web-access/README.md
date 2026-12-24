@@ -17,7 +17,7 @@ Set one of these environment variables:
 - `BRAVE_API_KEY` — Brave Search API key
 - `TAVILY_API_KEY` — Tavily Search API key
 - `SEARXNG_URL` — SearXNG instance URL
-- `ATEVE_API_KEY` — [Ateve Search](https://docs.ateve.ai/search/search-api-guide) API key (1,000 free requests/day at [ateve.ai/keys](https://ateve.ai/keys)); auto-detected if no earlier provider is configured, or select explicitly with `provider="ateve"`. This sends your query, result limit and API key to `https://api.ateve.ai/v1/search`.
+- `ATEVE_API_KEY` — Ateve Search API key; auto-detected if no earlier provider is configured, or select explicitly with `provider="ateve"`. This sends your query, result limit and API key to `https://api.ateve.ai/v1/search`.
 
 ## Tools
 
