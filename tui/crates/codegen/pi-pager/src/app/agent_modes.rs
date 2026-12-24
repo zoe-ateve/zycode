@@ -12,7 +12,7 @@
 //! - **Plan** is on top of those three: the pager turns it on and off with `session/set_mode`
 //!   (`plan`, `default`), and the agent says with `current_mode_update` that it is on or off. The
 //!   agent refuses edits until the user approves the plan of `submit_plan`; that question opens the
-//!   plan view (`views::plan_approval_view`). `zypi attach` does not offer it yet ([`plan_gate`]).
+//!   plan view (`views::plan_approval_view`).
 //! - **Default** is dropped by the agent (`default` is not one of the three values it recognises in
 //!   `pi/yolo_mode_changed`): after Always-Approve it shows Default and the agent still never asks.
 //!
@@ -25,6 +25,8 @@
 //! Auto (`--permission-mode auto`, or `[ui] permission_mode = "auto"` saved by an earlier pick).
 //! The interactive soft default of the vendored resolver is Auto; [`launch_auto`] does not use it.
 
+use pi_shell::util::config::EffectiveYolo;
+
 /// The agent honours Plan: it handles `session/set_mode` and plan mode restricts its tools.
 pub(crate) const PLAN: bool = true;
 
@@ -35,12 +37,6 @@ pub(crate) const AUTO: bool = true;
 /// The agent tells "Default" from Ask. Until it does, Default is a second name for Ask that Python
 /// drops on the floor.
 pub(crate) const DEFAULT: bool = false;
-
-/// Whether this process offers Plan. The daemon does not pass the mode on yet, so a session of
-/// `zypi attach` has no Plan stop.
-pub(crate) fn plan_gate() -> bool {
-    PLAN && !crate::acp::spawn::is_daemon_attach()
-}
 
 /// The values `--permission-mode` takes: the ones the agent can act on at the start.
 ///
@@ -72,9 +68,54 @@ pub(crate) fn launch_auto(
     )
 }
 
+/// Whether this launch starts in Always-Approve. `block` is the reason when the sessions are on
+/// another computer that does not let a remote client use the mode
+/// ([`crate::backend::SessionBackend::always_approve_block`]): it counts as a policy of this
+/// computer does, so the mode is not on the Shift+Tab ring and a saved one starts in Ask.
+pub(crate) fn launch_yolo(launch: EffectiveYolo, block: Option<&'static str>) -> EffectiveYolo {
+    match block {
+        Some(block) if launch.policy_block.is_none() => EffectiveYolo {
+            yolo: false,
+            blocked_warning: launch.yolo.then_some(block),
+            policy_block: Some(block),
+        },
+        _ => launch,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_computer_can_block_always_approve() {
+        let launch = |yolo, blocked_warning, policy_block| EffectiveYolo {
+            yolo,
+            blocked_warning,
+            policy_block,
+        };
+        for (here, there, expected) in [
+            (launch(true, None, None), None, launch(true, None, None)),
+            (
+                launch(true, None, None),
+                Some("no"),
+                launch(false, Some("no"), Some("no")),
+            ),
+            // The user did not ask for it, so there is nothing to tell.
+            (
+                launch(false, None, None),
+                Some("no"),
+                launch(false, None, Some("no")),
+            ),
+            (
+                launch(false, Some("policy"), Some("policy")),
+                Some("no"),
+                launch(false, Some("policy"), Some("policy")),
+            ),
+        ] {
+            assert_eq!(launch_yolo(here, there), expected, "{here:?}, {there:?}");
+        }
+    }
 
     /// The shipped agents honour Ask, Always-Approve, Auto and Plan. If this fails because a
     /// constant was flipped on purpose, the mode's own tests and `--permission-mode` change with it.

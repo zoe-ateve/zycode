@@ -15,8 +15,11 @@ zycode is a coding agent. This extension puts it in a chat view in VS Code. The 
 - A **Show diff** button for `write` and `edit` calls, before the call (what it would change) and after it (what it changed). The diff is for reading. The extension never writes your files.
 - A getting-started guide for the first start (a VS Code walkthrough), and help in the chat when the agent has no model, no key, or a key that is refused. The setup runs in a VS Code terminal, and you type the key there.
 - A **Past chats** view under the chat: the chats of the open folder. Open one to continue it, or delete it.
-- A mode menu in the chat: **Ask**, **Auto** and **Always approve**, plus a **Model** menu when multiple models are configured in `agent.toml`.
+- A mode menu in the chat: **Ask**, **Auto**, **Always approve** and, with agent 1.10.0 and later, **Plan**, plus a **Model** menu when multiple models are configured in `agent.toml`.
 - A **Thinking** menu next to it: the thinking level of the model (`off` to `max`; `max` only for an agent of version 1.0.0 or later). With the bundled agent a change takes effect at once, with no restart. An older agent (one that you choose with `zycode.agentPath`) needs an edit of `agent.toml` and a restart (see Thinking level).
+- Questions with options (agent 1.10.0 and later). When your answer changes the next step, the agent can show 1 to 4 questions with options. You select an option or type your own answer, then **Send answer** or **Skip**.
+- Two engines in the package: the Python agent (the default) and the Rust agent `pi-rust`. The setting `zycode.engine` picks one (see Two engines).
+- The pages of MCP tools (MCP Apps), off by default. When an MCP server has a page for a tool, the card of the call has an **Open page** button, and the page shows in the card. See [MCP Apps](https://github.com/zy1233/zycode/blob/main/docs/MCP-APPS.md) for how to turn them on and what a page can do.
 - **Steer** (agent 1.2.0 and later). While the agent works on a turn, the **Send** button says **Steer**. A steer is one more message. The agent shows it to the model at the next turn boundary, and a tool that runs is not stopped. The queued steers show above the message box. If the turn ends before the model has seen a steer, the text goes back to the message box. If the agent has already finished, the extension sends the text as a normal message.
 - **`/btw` side chat** (agent 1.2.0 and later). `/btw <question>` asks the agent a question on the side. The answer shows in a panel between the chat and the message box, also while a turn runs, and it is not saved to the chat. The agent answers from a read-only copy of the chat and calls no tool. `/btw` sends the whole chat (the system prompt, the messages, and the tool results cut to 4000 characters) to the model of `[btw] model` in `agent.toml`, or to the model of the chat when `[btw] model` is empty. That model can belong to another provider. **Stop** cancels an answer, and **Esc** closes the panel.
 - An avatar on every message. The `zycode` avatar is a built-in mascot that follows the model of the chat. Your avatar is a plain icon, or an image that you choose. Click an avatar to change it (see Avatars).
@@ -58,6 +61,7 @@ The **Past chats** view is under the chat. It lists the chats that the agent sav
 ## Permissions
 
 - The mode menu in the chat has three modes. **Ask** (default) asks about every call that is not read-only. **Auto** runs the calls that are clearly inside the scope and asks about the rest. **Always approve** asks about nothing.
+- **Plan mode** (agent 1.10.0 and later) is on top of these three. The agent reads and plans, and it writes no code until you approve the plan. A card shows the whole plan. Turn it on with **Plan** in the mode menu, `/mode plan` or `/plan <task>`. It is not a sandbox: a shell command that you allow can still write files.
 - The setting `zycode.permissionMode` sets the mode of a start. It has three values, `ask`, `auto` and `always-approve`. The extension sets the mode of each session with the `mode` option of the agent. This overrides `permission` in `agent.toml`, also when `agent.toml` says `always-approve`. An agent that has no `mode` option (an older `zycode.agentPath` program) keeps the mode of `agent.toml`, and the chat says so for `auto`.
 - **Code mode** (agent 1.1.0 and later, on by default). The model can write one Python script for the `codemode` tool. In **Ask** and **Auto** a card shows the whole script and asks before it starts. Then each tool call that the script makes gets its own card (the title ends with `(codemode)`, for example `bash (codemode)`). Read the script before you allow it. On macOS the sandbox has no limit on memory or on the number of processes; use a container or a virtual machine for code that you do not trust. `/codemode` shows or changes the mode.
 - **Always approve** from the menu of the chat: a modal warning comes first: every tool call, `bash` included, then runs with no question. While it is on, the header and the status bar show **Always approve**. From the menu it is for the open chat only: a new chat, a past chat that you open, and a restart of the agent or of VS Code start in the mode of the setting. With the setting at `always-approve`, each chat starts in **Always approve** with no modal (the setting is your consent), and the chat says that it is on. The setting has the scope `application`: only your user settings set it, never a folder's `.vscode/settings.json`. It is not offered in a folder that you did not trust (Restricted Mode), and it is taken away if you refuse the project-trust question of the agent. Then the setting does not apply either: the chat starts in Ask and says why. An agent that is older than 0.9.0 has no mode menu, so there is no **Always approve** for it. The extension uses the agent's own signal for this (`pi/yolo_mode_changed`), and it adds no wire item of its own.
@@ -78,6 +82,15 @@ The **Thinking** menu in the chat header shows the thinking level that the runni
 - **A model that does not think.** If `agent.toml` says `reasoning = false` for the model, the agent asks no provider to think, whatever the level is. The menu is then off, and its tooltip says why. The agent does not tell a client which model can think: the file is the only place that says it. If `reasoning` is not set, the menu is on, and a level other than `off` makes the agent treat the model as one that thinks. A model or provider that does not know thinking can answer with an error. Then set the level to `off`.
 - The menu is off while an answer runs, when `agent.toml` does not exist yet (run the setup first) and when it is not valid TOML.
 - The menu does not change how thinking blocks are shown. That is `zycode.showThinking`.
+
+## Two engines
+
+The package holds two agent programs. The setting `zycode.engine` picks the one that the chat view runs:
+
+- `python` (default): `zycode-agent`, the Python agent. It has all features.
+- `rust`: `pi-rust`, the Rust agent (alpha). It has no `workflow`, no `codemode`, no computer use and no Python extensions. It has run on Linux mostly.
+
+Both read the same `agent.toml`, the same keys and the same chats, so a chat of one opens in the other. After you change the setting, the extension asks to restart the agent. The setting is not used while `zycode.agentPath` is set. The Agents window does not read it: its daemon has its own engine. **Run setup** always uses the Python agent, because only that one has the setup questions; the result is for both.
 
 ## Avatars
 
@@ -114,6 +127,7 @@ The Agents window shows every session of the daemon, also those of the zycode ap
 | Setting | Default | Meaning |
 |---|---|---|
 | `zycode.agentPath` | empty | A program to run instead of the bundled agent: an absolute path, or a name that is found on `PATH`. |
+| `zycode.engine` | `python` | The bundled agent that the chat view runs: `python` or `rust` (see Two engines). A machine setting. |
 | `zycode.agentArgs` | `[]` | Arguments for it. For a Python install: path `python`, arguments `["-m", "pi_agent_cli"]`. |
 | `zycode.permissionMode` | `ask` | The mode of a start: `ask`, `auto` or `always-approve` (see above). User settings only. |
 | `zycode.agentsWindow.enabled` | `false` | Use zycode in the VS Code Agents window (see above). A machine setting: user settings only, and Settings Sync does not copy it. |
@@ -128,7 +142,7 @@ The Agents window shows every session of the daemon, also those of the zycode ap
 | `zycode.mcpServers` | `[]` | Application-scoped MCP server definitions forwarded in `session/new` and `session/load` (trusted workspaces only). Supports stdio servers and HTTP/SSE servers when the agent advertises support (`mcpCapabilities`). Note: `env` and `headers` values are stored as plain text in `settings.json`. |
 | `zycode.computerUse.*` | `inherit` / defaults | Override `[computer_use]` settings in `agent.toml` for `cua-driver` desktop automation (`enabled`, `permissionMode`, `exposure`, `textOnly`, `overlay`, timeouts, screenshots, and machine-scoped `command`, `socket`, `direct`, `capabilityManifest`, `approveCapabilityManifest`, `nativeWayland`). Disabled by default; requires an agent build that includes `pi-computer-use-py`. `bounded` mode only takes effect when `cua-driver mcp` owns its runtime (not with `socket`, and on macOS requires `direct = true`, which uses the host process's Accessibility and Screen Recording permissions). |
 
-`zycode.agentPath`, `zycode.agentArgs`, `zycode.daemonPath` and `zycode.mcpServers` do not read the settings of a folder (`.vscode/settings.json`): a folder must not choose the program or MCP servers that run on your machine. The same is true for `zycode.permissionMode`, `zycode.agentsWindow.enabled` and all `zycode.computerUse.*` settings (application/machine scoped only). The three avatar settings that name a file or an account are machine settings: a folder cannot set them either.
+`zycode.engine`, `zycode.agentPath`, `zycode.agentArgs`, `zycode.daemonPath` and `zycode.mcpServers` do not read the settings of a folder (`.vscode/settings.json`): a folder must not choose the program or MCP servers that run on your machine. The same is true for `zycode.permissionMode`, `zycode.agentsWindow.enabled` and all `zycode.computerUse.*` settings (application/machine scoped only). The three avatar settings that name a file or an account are machine settings: a folder cannot set them either.
 
 ## Privacy
 
@@ -138,6 +152,7 @@ Avatars use the network in two cases only, and both are your choice. If you turn
 
 ## Limits
 
+- A page of an MCP tool shows in a local window. In a remote window it shows only when VS Code forwards the port of the agent to the same port on your computer, and in VS Code in the browser it does not show. The card then says why.
 - The bundled agent is **not code-signed**. On macOS and Windows the system can warn when it starts.
 - The bundled agent has only the OpenAI-format provider (and services that speak that format). For the Anthropic or DeepSeek provider, install the Python agent and set `zycode.agentPath`.
 - On Linux the bundled agent and the bundled `zycode-daemon` need glibc 2.35 or newer (the release checks the daemon). There is no package for Alpine (musl), 32-bit ARM, or Windows on ARM.
@@ -148,4 +163,4 @@ Avatars use the network in two cases only, and both are your choice. If you turn
 
 ## Third-party software
 
-The package holds the agent program (a PyInstaller build of the Python agent). The licenses of what is inside are in `THIRD-PARTY-NOTICES`. This extension is MIT licensed (`LICENSE`).
+The package holds two agent programs: a PyInstaller build of the Python agent, and `pi-rust`. The licenses of what is inside are in `THIRD-PARTY-NOTICES`. This extension is MIT licensed (`LICENSE`).

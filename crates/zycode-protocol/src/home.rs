@@ -5,6 +5,7 @@
 //! `tests/conformance/home-dir-vectors.json`.
 
 use std::ffi::{OsStr, OsString};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 pub const ZYCODE_HOME_ENV: &str = "ZYCODE_HOME";
@@ -183,6 +184,34 @@ pub fn daemon_discovery_path(home: &Path) -> PathBuf {
 /// 256-bit hex auth token path (`<home>/daemon/daemon.token`).
 pub fn daemon_token_path(home: &Path) -> PathBuf {
     daemon_dir(home).join("daemon.token")
+}
+
+/// `<home>/daemon/remote.key`: the daemon's private key for paired devices. Every device knows the
+/// daemon by it: with another key, all of them must pair again.
+pub fn remote_key_path(home: &Path) -> PathBuf {
+    daemon_dir(home).join("remote.key")
+}
+
+/// `<home>/daemon/devices.json`: the paired devices.
+pub fn remote_devices_path(home: &Path) -> PathBuf {
+    daemon_dir(home).join("devices.json")
+}
+
+/// `<home>/remote`: this computer as a device of a daemon on another computer. The daemon of this
+/// computer uses nothing in it.
+pub fn remote_dir(home: &Path) -> PathBuf {
+    home.join("remote")
+}
+
+/// `<home>/remote/device.key`: the private key of this computer as a device. Every daemon that it
+/// paired with knows it by this key.
+pub fn device_key_path(home: &Path) -> PathBuf {
+    remote_dir(home).join("device.key")
+}
+
+/// `<home>/remote/computers.json`: the computers that this one paired with.
+pub fn paired_computers_path(home: &Path) -> PathBuf {
+    remote_dir(home).join("computers.json")
 }
 
 /// `<home>/daemon/ahp.token`: the token of the AHP endpoint. It is separate from
@@ -576,6 +605,11 @@ fn set_owner_only_dir(path: &Path) -> std::io::Result<()> {
         let _ = path;
     }
     Ok(())
+}
+
+/// Replace `path` as a whole, readable by its owner only (`0600` on POSIX).
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_file(path, bytes, true)
 }
 
 fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
@@ -2163,6 +2197,17 @@ pub fn read_daemon_idle_timeout_secs(home_dir: &Path) -> Option<u64> {
     u64::try_from(secs).ok()
 }
 
+/// Read `[agent].engine` from `<home>/agent.toml`, then from `<home>/config.toml`, as `zypi`
+/// does. `None`: no file names one. The value is as written; the caller checks it.
+pub fn read_agent_engine(home_dir: &Path) -> Option<String> {
+    ["agent.toml", "config.toml"].iter().find_map(|name| {
+        let raw = std::fs::read_to_string(home_dir.join(name)).ok()?;
+        let table = toml::from_str::<toml::Table>(&raw).ok()?;
+        let engine = table.get("agent")?.as_table()?.get("engine")?.as_str()?;
+        Some(engine.to_owned())
+    })
+}
+
 /// Read `[daemon].remote_always_approve` from `<home>/agent.toml`: may a remote client (the
 /// chat gateway) put a session in `always-approve`? Off unless it is `true` (chat gateway
 /// design §13.8, the user, 2026-12-10). It is in the home, never in a project.
@@ -2179,6 +2224,56 @@ pub fn read_daemon_remote_always_approve(home_dir: &Path) -> bool {
         .and_then(|d| d.get("remote_always_approve"))
         .and_then(toml::Value::as_bool)
         == Some(true)
+}
+
+/// Where `[daemon.remote]` of `<home>/agent.toml` tells the daemon to listen for paired devices
+/// (Phase 4 design §6). `None`: there is no such section, and remote access is off.
+///
+/// Anything that is not exactly right is an error, and then the daemon opens no port: this
+/// section opens the computer to a network. So the address is one address of this computer, not
+/// "all of them", and a key that this version does not know is no key to pass over (a later
+/// version can add a limit).
+pub fn read_daemon_remote_listen(home_dir: &Path) -> Result<Option<SocketAddr>, String> {
+    let path = home_dir.join("agent.toml");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    parse_daemon_remote_listen(&raw).map_err(|why| format!("{}: {why}", path.display()))
+}
+
+fn parse_daemon_remote_listen(raw: &str) -> Result<Option<SocketAddr>, String> {
+    let table = toml::from_str::<toml::Table>(raw).map_err(|e| e.message().to_owned())?;
+    let Some(section) = table
+        .get("daemon")
+        .and_then(toml::Value::as_table)
+        .and_then(|daemon| daemon.get("remote"))
+    else {
+        return Ok(None);
+    };
+    let form = r#"write the section [daemon.remote] with one key, listen = "<address>:<port>""#;
+    let section = section.as_table().ok_or(form)?;
+    if let Some(key) = section.keys().find(|key| *key != "listen") {
+        return Err(format!(
+            "[daemon.remote] has the unknown key {key:?}; {form}"
+        ));
+    }
+    let listen = section.get("listen").and_then(toml::Value::as_str);
+    let listen = listen.ok_or_else(|| format!("[daemon.remote] has no listen; {form}"))?;
+    let address = listen.trim().parse::<SocketAddr>().map_err(|_| {
+        format!(
+            r#"[daemon.remote] listen = {listen:?} is not an IP address and a port, for example "100.64.0.10:47800""#
+        )
+    })?;
+    // `::ffff:0.0.0.0` is 0.0.0.0 to the system, but not to `is_unspecified`.
+    let ip = address.ip().to_canonical();
+    if ip.is_unspecified() || ip.is_multicast() || address.port() == 0 {
+        return Err(format!(
+            "[daemon.remote] listen = {listen:?} must be one address of this computer and a port that is not 0"
+        ));
+    }
+    Ok(Some(address))
 }
 
 /// Read full non-secret `AgentConfigDocument` from `<home>/agent.toml`.
@@ -3425,7 +3520,7 @@ mod migration_and_setup_tests {
         assert_eq!(saved.models[0].id, "deepseek-chat");
         assert!(!saved.skills.include_builtin);
         assert_eq!(saved.skills.disabled, vec!["legacy-skill"]);
-        assert_eq!(crate::PROTOCOL_VERSION, "0.2.1");
+        assert_eq!(crate::PROTOCOL_VERSION, "0.2.4");
     }
 
     #[test]
@@ -3678,5 +3773,70 @@ custom_preserved_flag = true
         assert_eq!(msgs[1].tool_calls[0].exit_code, Some(0));
         assert!(msgs[2].steered);
         assert_eq!(msgs[2].steer_id.as_deref(), Some("st-9"));
+    }
+
+    /// Phase 4 design §6. `[daemon.remote]` opens the computer to a network, so whatever is not
+    /// exactly right opens nothing and says why.
+    #[test]
+    fn only_a_section_that_is_right_opens_the_remote_port() {
+        for (raw, address) in [
+            ("", None),
+            ("model_id = \"m\"\n[daemon]\nidle_timeout_secs = 5\n", None),
+            (
+                "[daemon.remote]\nlisten = \"100.64.0.10:47800\"\n",
+                Some("100.64.0.10:47800"),
+            ),
+            (
+                "[daemon]\nremote = { listen = \"[fd7a::1]:47800\" }\n",
+                Some("[fd7a::1]:47800"),
+            ),
+        ] {
+            let read = parse_daemon_remote_listen(raw).map(|a| a.map(|a| a.to_string()));
+            assert_eq!(read, Ok(address.map(str::to_owned)), "{raw}");
+        }
+        for (raw, why) in [
+            ("[daemon.remote]\n", "no listen"),
+            ("[daemon]\nremote = true\n", "with one key"),
+            ("[daemon.remote]\nlisten = 47800\n", "no listen"),
+            ("[daemon.remote]\nlisten = \"100.64.0.10\"\n", "a port"),
+            (
+                "[daemon.remote]\nlisten = \"desk:47800\"\n",
+                "an IP address",
+            ),
+            // Every network of the computer, also the next café.
+            (
+                "[daemon.remote]\nlisten = \"0.0.0.0:47800\"\n",
+                "one address",
+            ),
+            ("[daemon.remote]\nlisten = \"[::]:47800\"\n", "one address"),
+            // The same as 0.0.0.0, written as an IPv6 address.
+            (
+                "[daemon.remote]\nlisten = \"[::ffff:0.0.0.0]:47800\"\n",
+                "one address",
+            ),
+            // A port that changes: every device would lose the daemon.
+            ("[daemon.remote]\nlisten = \"100.64.0.10:0\"\n", "not 0"),
+            (
+                "[daemon.remote]\nlisten = \"100.64.0.10:47800\"\nallow = [\"a\"]\n",
+                "unknown key \"allow\"",
+            ),
+            ("[daemon.remote\nlisten = \"100.64.0.10:47800\"\n", ""),
+        ] {
+            let error = parse_daemon_remote_listen(raw).expect_err(raw);
+            assert!(error.contains(why), "{raw}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_remote_address_comes_from_the_agent_toml_of_the_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(read_daemon_remote_listen(tmp.path()), Ok(None));
+        let file = tmp.path().join("agent.toml");
+        std::fs::write(&file, "[daemon.remote]\nlisten = \"127.0.0.1:47800\"\n").unwrap();
+        let read = read_daemon_remote_listen(tmp.path());
+        assert_eq!(read, Ok(Some("127.0.0.1:47800".parse().unwrap())));
+        std::fs::write(&file, "[daemon.remote]\n").unwrap();
+        let error = read_daemon_remote_listen(tmp.path()).unwrap_err();
+        assert!(error.starts_with(file.to_str().unwrap()), "{error}");
     }
 }

@@ -19,17 +19,18 @@ use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use zycode_client::{
-    ClientError, ClientSessionProjection, ConnectOptions, ZycodeClient, discover_or_spawn,
-    stop_daemon,
+    ClientError, ClientSessionProjection, ConnectOptions, ENGINE_ENV, ZycodeClient, app_engine,
+    discover_or_spawn, session_engine, stop_daemon,
 };
 use zycode_protocol::{
     AgentConfigUpdateRequest, ApprovalRespondRequest, AttachRequest, BtwRequest,
-    ClientCapabilitiesRequest, ComputerUseConfigRequest, CreateSessionRequest, EventEnvelope,
-    HandoffOpenRequest, InitialConfigRequest, McpServerConfig, PromptAttachment,
+    ClientCapabilitiesRequest, ComputerUseConfigRequest, CreateSessionRequest,
+    DaemonStatusResponse, EventEnvelope,
+    HandoffOpenRequest, InitialConfigRequest, McpAppOpenRequest, McpServerConfig, PromptAttachment,
     QuestionRespondRequest, SkillsConfigSummary, SteerRequest, WorkspaceCreatePrRequest,
     WorkspaceRevertRequest, daemon_discovery_path, daemon_ipc_endpoint, inspect_agent_config,
-    migrate_legacy_home, resolve_home, save_computer_use_config, save_initial_agent_config,
-    trust_store_path,
+    migrate_legacy_home, read_agent_engine, resolve_home, save_computer_use_config,
+    save_initial_agent_config, trust_store_path,
 };
 
 /// Shared multi-threaded Tokio runtime driving `zycode_client` Local IPC sockets off the UI thread.
@@ -739,6 +740,8 @@ fn copy_text_to_os_clipboard(text: &str) -> bool {
 #[class]
 pub struct ZycodeNativeClient {
     client: Option<Arc<ZycodeClient>>,
+    /// The home of the connected daemon: `agent.toml` there can name the engine.
+    home: Option<PathBuf>,
     daemon_epoch: String,
     engine_default: String,
     projections: HashMap<String, ClientSessionProjection>,
@@ -753,6 +756,7 @@ impl ZycodeNativeClient {
     pub fn new() -> Self {
         Self {
             client: None,
+            home: None,
             daemon_epoch: String::new(),
             engine_default: String::new(),
             projections: HashMap::new(),
@@ -773,7 +777,7 @@ impl ZycodeNativeClient {
         self.daemon_epoch.clone()
     }
 
-    /// Default engine advertised by the connected daemon (`"python"` or `"mock"`).
+    /// The engine of the sessions that the app opens in the connected daemon (`"rust"`, `"python"` or `"mock"`).
     #[getter]
     pub fn engine_default(&self) -> String {
         self.engine_default.clone()
@@ -849,6 +853,27 @@ impl ZycodeNativeClient {
         serde_json::to_string(&resp).map_err(|e| JsError::Error(e.to_string()))
     }
 
+    /// Makes a pairing link for one device (`zycode/remote/pair_start`) as JSON.
+    pub async fn remote_pair_start(this: Instance<Self>) -> Result<String, JsError> {
+        let client = require_client(&this)?;
+        let resp = run_on_rt(async move { client.remote_pair_start().await }).await?;
+        serde_json::to_string(&resp).map_err(|e| JsError::Error(e.to_string()))
+    }
+
+    /// Fetches the paired devices and the remote address (`zycode/remote/devices`) as JSON.
+    pub async fn remote_devices(this: Instance<Self>) -> Result<String, JsError> {
+        let client = require_client(&this)?;
+        let resp = run_on_rt(async move { client.remote_devices().await }).await?;
+        serde_json::to_string(&resp).map_err(|e| JsError::Error(e.to_string()))
+    }
+
+    /// Takes the access of a paired device away and closes its connections. `false`: no device
+    /// has this id.
+    pub async fn remote_revoke(this: Instance<Self>, id: String) -> Result<bool, JsError> {
+        let client = require_client(&this)?;
+        run_on_rt(async move { client.remote_revoke(id).await }).await
+    }
+
     /// Requests graceful `zycode/daemon/drain_and_restart` as JSON.
     pub async fn drain_and_restart(
         this: Instance<Self>,
@@ -862,6 +887,7 @@ impl ZycodeNativeClient {
 
     /// Cleanly stops `zycode-daemon` on desktop app exit when no other client is attached (`attached_clients <= 1`),
     /// preventing orphaned `zycode-daemon.exe` processes while preserving shared daemons for other clients (RM-2).
+    /// Without `force` it also keeps a daemon with remote access on: a paired phone needs it.
     pub async fn shutdown_for_app_exit(
         this: Instance<Self>,
         force: Option<bool>,
@@ -882,9 +908,7 @@ impl ZycodeNativeClient {
         let drained = run_on_rt(async move {
             let result = tokio::time::timeout(Duration::from_millis(400), async {
                 let status = client.status().await?;
-                if status.attached_clients <= 1
-                    && (f || (status.active_turns == 0 && status.pending_approvals == 0))
-                {
+                if status.attached_clients <= 1 && (f || nobody_needs(&status)) {
                     let resp = client.drain_and_restart(f).await?;
                     if resp.drained {
                         // Allow the daemon's 50ms shutdown timer to flush cleanup_runtime_files and exit.
@@ -921,8 +945,7 @@ impl ZycodeNativeClient {
             let res = tokio::time::timeout(Duration::from_millis(160), async {
                 if let Ok(status) = client.status().await
                     && status.attached_clients <= 1
-                    && status.active_turns == 0
-                    && status.pending_approvals == 0
+                    && nobody_needs(&status)
                     && let Ok(resp) = client.drain_and_restart(false).await
                     && resp.drained
                 {
@@ -1042,6 +1065,7 @@ impl ZycodeNativeClient {
         permission_mode: Option<String>,
     ) -> Result<String, JsError> {
         let client = require_client(&this)?;
+        let engine = engine_for_request(&this, &client, None)?;
         let req = zycode_protocol::LoadSessionRequest {
             session_id,
             cwd: cwd
@@ -1050,7 +1074,7 @@ impl ZycodeNativeClient {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             permission_mode,
-            engine: None,
+            engine: Some(engine),
         };
         let resp = run_on_rt(async move { client.load_session(req).await }).await?;
         serde_json::to_string(&resp).map_err(|e| JsError::Error(e.to_string()))
@@ -1065,10 +1089,11 @@ impl ZycodeNativeClient {
         permission_mode: Option<String>,
     ) -> Result<String, JsError> {
         let client = require_client(&this)?;
+        let engine = engine_for_request(&this, &client, engine)?;
         let req = CreateSessionRequest {
             cwd,
             session_id,
-            engine,
+            engine: Some(engine),
             permission_mode,
             ..Default::default()
         };
@@ -1087,10 +1112,11 @@ impl ZycodeNativeClient {
         worktree_path: Option<String>,
     ) -> Result<String, JsError> {
         let client = require_client(&this)?;
+        let engine = engine_for_request(&this, &client, engine)?;
         let req = CreateSessionRequest {
             cwd,
             session_id,
-            engine,
+            engine: Some(engine),
             permission_mode,
             workspace_root,
             worktree_path,
@@ -1591,6 +1617,39 @@ impl ZycodeNativeClient {
         serde_json::to_string(&value).map_err(|e| JsError::Error(e.to_string()))
     }
 
+    /// Opens the page of a tool call of an MCP server (`zycode/session/mcp_app_open`, ACP `X17`)
+    /// and gives `{ app_id, url, prefers_border? }` as JSON. `theme` is `light` or `dark`;
+    /// `browser`: the page opens in the user's browser, not in a web view of the app.
+    pub async fn open_mcp_app(
+        this: Instance<Self>,
+        session_id: String,
+        tool_call_id: String,
+        theme: Option<String>,
+        locale: Option<String>,
+        browser: bool,
+    ) -> Result<String, JsError> {
+        let client = require_client(&this)?;
+        let req = McpAppOpenRequest {
+            session_id,
+            tool_call_id,
+            theme,
+            locale,
+            browser,
+        };
+        let opened = run_on_rt(async move { client.open_mcp_app(req).await }).await?;
+        serde_json::to_string(&opened).map_err(|e| JsError::Error(e.to_string()))
+    }
+
+    /// Closes a page of `openMcpApp` (`zycode/session/mcp_app_close`). `false`: it was not open.
+    pub async fn close_mcp_app(
+        this: Instance<Self>,
+        session_id: String,
+        app_id: String,
+    ) -> Result<bool, JsError> {
+        let client = require_client(&this)?;
+        run_on_rt(async move { client.close_mcp_app(&session_id, &app_id).await }).await
+    }
+
     /// Cancels an active `/btw` side question (`zycode/session/btw_cancel`).
     pub async fn cancel_btw(
         this: Instance<Self>,
@@ -1843,6 +1902,29 @@ impl ZycodeNativeClient {
     }
 }
 
+/// The engine that a session request of the app names: what the caller gave, else the engine of
+/// the app ([`session_engine`]), read again for each request so that a change of `agent.toml`
+/// counts for the next session.
+fn engine_for_request(
+    this: &Instance<ZycodeNativeClient>,
+    client: &ZycodeClient,
+    asked: Option<String>,
+) -> Result<String, JsError> {
+    if let Some(name) = asked.filter(|name| !name.trim().is_empty()) {
+        return Ok(name);
+    }
+    let home = this.with(|state| state.home.clone()).unwrap_or_default();
+    session_engine(client.handshake(), &home)
+        .map(|engine| engine.name)
+        .map_err(JsError::Error)
+}
+
+/// Whether the app may stop the daemon when it ends, if no other client is attached: no turn runs,
+/// no approval waits, and no paired device can need it later (Phase 4, step C1).
+fn nobody_needs(status: &DaemonStatusResponse) -> bool {
+    status.active_turns == 0 && status.pending_approvals == 0 && !status.remote_access
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect_inner(
     this: Instance<ZycodeNativeClient>,
@@ -1882,6 +1964,22 @@ async fn connect_inner(
             extra_args.push(py.to_string_lossy().into_owned());
         }
     }
+    let home_dir = home
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| resolve_home(None).map(|h| h.read_path));
+    if !mock_engine.unwrap_or(false)
+        && let Ok(engine) = app_engine(
+            std::env::var(ENGINE_ENV).ok().as_deref(),
+            home_dir.as_deref().and_then(read_agent_engine).as_deref(),
+        )
+    {
+        // The app names its engine in each request; the warm worker is of that engine too.
+        extra_args.push("--standby".to_owned());
+        extra_args.push(engine.to_owned());
+    }
     if let Some(secs) = idle_timeout_secs {
         extra_args.push("--idle-timeout-secs".to_owned());
         extra_args.push(secs.to_string());
@@ -1912,13 +2010,22 @@ async fn connect_inner(
         Ok(connected)
     })
     .await?;
-    let hs = connected.handshake().clone();
+    let mut hs = connected.handshake().clone();
+    let chosen = home_dir
+        .as_deref()
+        .and_then(|home| session_engine(&hs, home).ok());
+    // What the app shows is the engine of its own sessions, not the default of the daemon.
+    if let Some(chosen) = &chosen {
+        hs.engine_default = chosen.name.clone();
+    }
+    let rust_missing = chosen.is_some_and(|c| c.rust_missing);
     let mut changes = connected.subscribe_sessions_changed();
     let client_arc = Arc::new(connected);
     let pump_client = Arc::clone(&client_arc);
 
     this.with_mut(|state| {
         state.client = Some(client_arc);
+        state.home = home_dir;
         state.daemon_epoch = hs.daemon_epoch.clone();
         state.engine_default = hs.engine_default.clone();
         state.projections.clear();
@@ -1960,7 +2067,10 @@ async fn connect_inner(
         }
     });
 
-    serde_json::to_string(&hs).map_err(|e| JsError::Error(e.to_string()))
+    let mut answer = serde_json::to_value(&hs).map_err(|e| JsError::Error(e.to_string()))?;
+    // The app wants `rust` and this daemon has no `pi-rust`: the TSX side says so in its log.
+    answer["rust_missing"] = json!(rust_missing);
+    Ok(answer.to_string())
 }
 
 /// What the pump of a session tells the TSX side about the next item of its channel.
@@ -1974,12 +2084,28 @@ fn pump_message(
     item: Option<&EventEnvelope>,
 ) -> Value {
     match item {
-        Some(envelope) if proj.apply_event(envelope).is_ok() => json!({
-            "kind": "event",
-            "session_id": session_id,
-            "envelope": envelope,
-            "snapshot": proj.to_snapshot(),
-        }),
+        Some(envelope) if proj.apply_event(envelope).is_ok() => {
+            let omit_committed_transcripts = !matches!(
+                envelope.event,
+                zycode_protocol::SessionEventKind::MessageCommitted { .. }
+                    | zycode_protocol::SessionEventKind::TurnFinished { .. }
+            );
+            let mut snapshot = proj.to_snapshot();
+            if omit_committed_transcripts && let Some(ref mut snap) = snapshot {
+                for msg in &mut snap.committed_messages {
+                    for tc in &mut msg.tool_calls {
+                        tc.subagent_events.clear();
+                    }
+                }
+            }
+            json!({
+                "kind": "event",
+                "session_id": session_id,
+                "envelope": envelope,
+                "snapshot": snapshot,
+                "committed_transcripts_omitted": omit_committed_transcripts,
+            })
+        }
         _ => json!({ "kind": "gap", "session_id": session_id }),
     }
 }
@@ -1992,7 +2118,9 @@ fn require_client(this: &Instance<ZycodeNativeClient>) -> Result<Arc<ZycodeClien
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zycode_protocol::SessionEventKind;
+    use zycode_protocol::{
+        CommittedMessage, SessionEventKind, SubagentEvent, SubagentEventKind, ToolCallRecord,
+    };
 
     fn event(seq: u64) -> EventEnvelope {
         EventEnvelope {
@@ -2003,6 +2131,28 @@ mod tests {
             event: SessionEventKind::TextDelta {
                 delta: "x".to_owned(),
             },
+        }
+    }
+
+    /// The first exit condition of Phase 4: the user ends the desktop app, and the phone goes on.
+    #[test]
+    fn the_app_leaves_a_daemon_that_a_device_can_need() {
+        let idle = DaemonStatusResponse {
+            daemon_epoch: "e".to_owned(),
+            pid: 1,
+            active_turns: 0,
+            pending_approvals: 0,
+            attached_clients: 1,
+            session_count: 1,
+            remote_access: false,
+        };
+        assert!(nobody_needs(&idle));
+        for (what, status) in [
+            ("a turn", DaemonStatusResponse { active_turns: 1, ..idle.clone() }),
+            ("an approval", DaemonStatusResponse { pending_approvals: 1, ..idle.clone() }),
+            ("remote access", DaemonStatusResponse { remote_access: true, ..idle.clone() }),
+        ] {
+            assert!(!nobody_needs(&status), "{what}");
         }
     }
 
@@ -2021,5 +2171,104 @@ mod tests {
 
         // The channel ended.
         assert_eq!(pump_message("s", &mut proj, None), gap);
+    }
+
+    #[test]
+    fn a_pump_omits_committed_swarm_transcripts_on_streaming_events_only() {
+        let mut proj = ClientSessionProjection::empty();
+        proj.apply_attach(&zycode_protocol::AttachResponse {
+            gap: true,
+            current_epoch: "e".to_owned(),
+            snapshot_seq: Some(0),
+            events: None,
+            snapshot: Some(zycode_protocol::SessionStateSnapshot {
+                snapshot_seq: 0,
+                daemon_epoch: "e".to_owned(),
+                committed_messages: Vec::new(),
+                has_more_history: false,
+                total_messages: 0,
+                history_start_index: 0,
+                in_flight_assistant: None,
+                running_tools: Vec::new(),
+                active_tool_calls: Vec::new(),
+                pending_approvals: Vec::new(),
+                pending_steers: Vec::new(),
+                session_meta: zycode_protocol::SessionMeta {
+                    session_id: "s".to_owned(),
+                    permission_mode: "ask".to_owned(),
+                    ..Default::default()
+                },
+            }),
+        })
+        .expect("apply attach");
+        let committed = EventEnvelope {
+            session_id: "s".to_owned(),
+            daemon_epoch: "e".to_owned(),
+            seq: 1,
+            timestamp_ms: 1,
+            event: SessionEventKind::MessageCommitted {
+                message: CommittedMessage {
+                    id: "m1".to_owned(),
+                    role: "assistant".to_owned(),
+                    text: "done".to_owned(),
+                    tool_calls: vec![ToolCallRecord {
+                        tool_call_id: "swarm_1".to_owned(),
+                        title: "swarm".to_owned(),
+                        tool_name: Some("swarm".to_owned()),
+                        status: "completed".to_owned(),
+                        subagent_events: vec![SubagentEvent {
+                            seq: 1,
+                            end_seq: None,
+                            actor: "w1".to_owned(),
+                            task_id: Some("t1".to_owned()),
+                            kind: SubagentEventKind::TextDelta {
+                                text: "hello".to_owned(),
+                            },
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            },
+        };
+        let commit_msg = pump_message("s", &mut proj, Some(&committed));
+        assert_eq!(commit_msg["committed_transcripts_omitted"], false);
+        assert_eq!(
+            commit_msg["snapshot"]["committed_messages"][0]["tool_calls"][0]["subagent_events"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+
+        let delta_msg = pump_message("s", &mut proj, Some(&event(2)));
+        assert_eq!(delta_msg["committed_transcripts_omitted"], true);
+        let omitted_tc = &delta_msg["snapshot"]["committed_messages"][0]["tool_calls"][0];
+        assert!(omitted_tc.get("subagent_events").is_none());
+
+        // Underlying projection retains the transcript intact for attach/TurnFinished.
+        assert_eq!(
+            proj.to_snapshot().expect("snapshot").committed_messages[0].tool_calls[0]
+                .subagent_events
+                .len(),
+            1
+        );
+
+        let finished = EventEnvelope {
+            session_id: "s".to_owned(),
+            daemon_epoch: "e".to_owned(),
+            seq: 3,
+            timestamp_ms: 3,
+            event: SessionEventKind::TurnFinished {
+                stop_reason: "end_turn".to_owned(),
+            },
+        };
+        let fin_msg = pump_message("s", &mut proj, Some(&finished));
+        assert_eq!(fin_msg["committed_transcripts_omitted"], false);
+        assert_eq!(
+            fin_msg["snapshot"]["committed_messages"][0]["tool_calls"][0]["subagent_events"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
     }
 }

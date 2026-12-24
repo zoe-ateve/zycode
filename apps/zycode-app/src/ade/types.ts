@@ -67,6 +67,91 @@ export type ResultBlock =
     }
   | { kind: "checklist"; title?: string; items?: { text: string; status?: string }[] };
 
+/** Runtime-assigned X16 origin attribution carried on sub-agent permission requests. */
+export interface ApprovalOrigin {
+  kind: string;
+  actor?: string | null;
+  taskId?: string | null;
+  parentToolCallId?: string | null;
+}
+
+/** One live event streamed by a running sub-agent (`w1`, `w2`, ..., `verifier`): ACP extension X16. */
+export type SubagentEvent =
+  | {
+      seq: number;
+      endSeq?: number;
+      actor: string;
+      taskId?: string | null;
+      kind: "thought_delta";
+      text: string;
+    }
+  | {
+      seq: number;
+      endSeq?: number;
+      actor: string;
+      taskId?: string | null;
+      kind: "text_delta";
+      text: string;
+    }
+  | {
+      seq: number;
+      endSeq?: number;
+      actor: string;
+      taskId?: string | null;
+      kind: "tool_start";
+      toolCallId: string;
+      toolName: string;
+      summary: string;
+    }
+  | {
+      seq: number;
+      endSeq?: number;
+      actor: string;
+      taskId?: string | null;
+      kind: "tool_end";
+      toolCallId: string;
+      toolName: string;
+      isError?: boolean;
+      output?: string;
+    }
+  | {
+      seq: number;
+      endSeq?: number;
+      actor: string;
+      taskId?: string | null;
+      kind: "usage";
+      input?: number;
+      output?: number;
+      totalTokens?: number;
+      costTotal?: number | null;
+    }
+  | {
+      seq: number;
+      endSeq?: number;
+      actor: string;
+      taskId?: string | null;
+      kind: "status";
+      state: string;
+      detail?: string | null;
+    };
+
+/** Cumulative token and cost totals per `(actor, taskId)` retained outside the event ring. */
+export interface SubagentUsageEntry {
+  actor: string;
+  taskId?: string | null;
+  input: number;
+  output: number;
+  totalTokens: number;
+  costTotal?: number | null;
+}
+
+/** The page of a tool of an MCP server (MCP Apps, ACP extension X17). */
+export interface McpAppRef {
+  server: string;
+  tool: string;
+  resourceUri: string;
+}
+
 export interface ToolCallRecord {
   tool_call_id: string;
   title: string;
@@ -81,6 +166,14 @@ export interface ToolCallRecord {
   progress?: ToolProgress | null;
   /** The last result blocks of the call (ACP extension X15). */
   blocks?: ResultBlock[] | null;
+  /** The page of the call, when its MCP server has one (ACP extension X17). */
+  mcp_app?: McpAppRef | null;
+  /** Bounded live sub-agent event stream retained in memory by daemon (ACP extension X16). */
+  subagent_events?: SubagentEvent[];
+  /** Cumulative per-`(actor, taskId)` usage retained outside the bounded event ring. */
+  subagent_usage?: SubagentUsageEntry[];
+  /** Number of older sub-agent events evicted from the bounded ring buffer. */
+  subagent_events_dropped?: number;
   started_at_ms: number;
   finished_at_ms?: number | null;
 }
@@ -144,6 +237,8 @@ export interface PendingApproval {
   seq: number;
   kind?: ApprovalKind;
   options?: ApprovalOption[];
+  /** Runtime-assigned X16 attribution (`actor`, `taskId`, `parentToolCallId`). */
+  origin?: ApprovalOrigin | null;
 }
 
 /** A form question of the agent (`ask_user_question`) that waits for the user's answer. */
@@ -213,6 +308,10 @@ export type SessionEventKind =
       raw_input?: unknown;
     }
   | { type: "tool_update"; tool_call_id: string; chunk: string }
+  | { type: "tool_progress"; tool_call_id: string; progress?: ToolProgress | null }
+  | { type: "tool_blocks"; tool_call_id: string; blocks: ResultBlock[] }
+  | { type: "tool_mcp_app"; tool_call_id: string; app: McpAppRef }
+  | { type: "subagent_events"; tool_call_id: string; events: SubagentEvent[] }
   | {
       type: "tool_end";
       tool_call_id: string;
@@ -262,6 +361,7 @@ export interface NativeEventMessage {
   session_id: string;
   envelope: EventEnvelope;
   snapshot: SessionStateSnapshot;
+  committed_transcripts_omitted?: boolean;
 }
 
 /** Events of the session are missing, and the bridge sends no more of them: attach again. */
@@ -289,7 +389,10 @@ export interface HandshakeResponse {
   daemon_version: string;
   protocol_version: string;
   compatible: boolean;
+  /** The engine of the sessions that this app opens, not the default of the daemon. */
   engine_default: string;
+  /** The app wants `rust`, and the daemon found no `pi-rust`: its sessions run on `python`. */
+  rust_missing?: boolean;
 }
 
 export interface DaemonStatusResponse {
@@ -299,6 +402,27 @@ export interface DaemonStatusResponse {
   pending_approvals: number;
   attached_clients: number;
   session_count: number;
+}
+
+/** `zycode/remote/pair_start`: a link that lets one device pair, once. It is a secret. */
+export interface PairStartResponse {
+  link: string;
+  expires_at_ms: number;
+}
+
+export interface RemoteDevice {
+  id: string;
+  name: string;
+  created_at_ms: number;
+  last_seen_at_ms?: number;
+  connected: boolean;
+}
+
+/** `zycode/remote/devices`. With no `listen` and no `problem`, remote access is off. */
+export interface RemoteDevicesResponse {
+  devices: RemoteDevice[];
+  listen?: string;
+  problem?: string;
 }
 
 export interface DrainAndRestartResponse {
@@ -576,4 +700,4 @@ export interface ResolvedApprovalLog {
   resolved_at_ms: number;
 }
 
-export type AdeTab = "chat" | "diff" | "approvals" | "settings" | "spike";
+export type AdeTab = "chat" | "swarm" | "diff" | "approvals" | "settings" | "spike";

@@ -16,7 +16,7 @@ use serde_json::Value;
 ///   client cannot read it, and [`crate::protocol_versions_compatible`] refuses the pair.
 ///
 /// `tests/forward_compat.rs` records the events of the current version.
-pub const PROTOCOL_VERSION: &str = "0.2.1";
+pub const PROTOCOL_VERSION: &str = "0.2.4";
 
 /// JSON-RPC 2.0 version literal.
 pub const JSONRPC_VERSION: &str = "2.0";
@@ -49,6 +49,9 @@ pub const REMOTE_CLIENT_FORBIDDEN_REASON: &str = "remote_client_forbidden";
 /// Canonical machine-readable error reason string for RM-3 Project Trust rejection.
 pub const UNTRUSTED_PROJECT_REASON: &str = "untrusted_project";
 
+/// `data.reason` of a new session whose folder is not on the daemon's computer.
+pub const NO_SUCH_FOLDER_REASON: &str = "no_such_folder";
+
 /// `zycode/*` JSON-RPC method names (roadmap §3.2.1 & §3.2.4).
 pub mod methods {
     pub const DAEMON_HANDSHAKE: &str = "zycode/daemon/handshake";
@@ -72,6 +75,9 @@ pub mod methods {
     pub const SESSION_COMPACT: &str = "zycode/session/compact";
     /// The session's context, part by part (ACP `X13`, `pi/session/context`).
     pub const SESSION_CONTEXT: &str = "zycode/session/context";
+    /// The page of a tool call of an MCP server (ACP `X17`): open it, close it. A local client only.
+    pub const SESSION_MCP_APP_OPEN: &str = "zycode/session/mcp_app_open";
+    pub const SESSION_MCP_APP_CLOSE: &str = "zycode/session/mcp_app_close";
     pub const SESSION_STEER: &str = "zycode/session/steer";
     pub const SESSION_BTW: &str = "zycode/session/btw";
     pub const SESSION_BTW_CANCEL: &str = "zycode/session/btw_cancel";
@@ -116,6 +122,18 @@ pub mod methods {
     pub const CONFIG_SKILLS_LIST: &str = "zycode/config/skills_list";
     pub const CONFIG_SKILLS_UPDATE: &str = "zycode/config/skills_update";
     pub const HANDOFF_OPEN: &str = "zycode/handoff/open";
+
+    /// Make a pairing link ([`crate::PairStartResponse`]). The three `zycode/remote/*` requests
+    /// are for a local client only; added in 0.2.3.
+    pub const REMOTE_PAIR_START: &str = "zycode/remote/pair_start";
+    /// The paired devices ([`crate::RemoteDevicesResponse`]).
+    pub const REMOTE_DEVICES: &str = "zycode/remote/devices";
+    /// Remove a device and close its connections ([`crate::RevokeDeviceRequest`]).
+    pub const REMOTE_REVOKE: &str = "zycode/remote/revoke";
+    /// Notification (daemon to a device that pairs): see [`crate::PairedNotification`].
+    pub const REMOTE_PAIRED: &str = "zycode/remote/paired";
+    /// Notification (daemon to a device): see [`crate::RefusedNotification`].
+    pub const REMOTE_REFUSED: &str = "zycode/remote/refused";
 }
 
 /// JSON-RPC 2.0 request frame.

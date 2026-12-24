@@ -12,6 +12,7 @@ import {
 } from "./src/ade/historyGroups";
 import { ICON_NAMES, iconSvgUri } from "./src/ade/icons";
 import { checklistMark, fileLines, knownBlocks, tableLines, textColumns } from "./src/ade/resultBlocks";
+import { optionName, planQuestion } from "./src/ade/planApproval";
 import { progressRows, progressSummary, statusMark } from "./src/ade/toolProgress";
 import {
   acceptResult,
@@ -24,6 +25,36 @@ import {
 const DESKTOP = { width: 1280, height: 860, platform: "linux" as const };
 const HARNESS = "./src/ade/OptimizationsHarness.tsx";
 const normUnix = (p: string) => p.replace(/[\\/]+$/, "");
+
+describe("Plan mode", () => {
+  const approval = (toolCall: unknown) => ({
+    request_id: "r1",
+    session_id: "s1",
+    tool_name: "Plan: Add a cache",
+    summary: "{}",
+    payload: { toolCall },
+    requested_at_ms: 1,
+    seq: 1,
+    options: [{ option_id: "approve-plan", name: "Start implementing", kind: "allow_once" }],
+  });
+
+  test("finds the plan of submit_plan, and no other tool's input", () => {
+    const call = {
+      title: "Plan: Add a cache",
+      rawInput: { plan: "# Add a cache" },
+      _meta: { "pi/toolName": "submit_plan" },
+    };
+    expect(planQuestion(approval(call))).toEqual({
+      title: "Plan: Add a cache",
+      plan: "# Add a cache",
+    });
+    expect(planQuestion(approval({ ...call, _meta: { "pi/toolName": "write" } }))).toBeNull();
+    expect(planQuestion(approval({ ...call, rawInput: { path: "plans/a.md" } }))).toBeNull();
+    expect(planQuestion(approval(null))).toBeNull();
+    expect(optionName(approval(call), "allow_once")).toBe("Start implementing");
+    expect(optionName(approval(call), "allow_always")).toBeNull();
+  });
+});
 
 describe("Sidebar layout and history grouping", () => {
   test("places Workspaces section above History Sessions in the sidebar", async () => {
@@ -417,6 +448,7 @@ describe("Vector button icons", () => {
     const requiredIds = [
       "icon-titlebar-sidebar",
       "icon-nav-chat",
+      "icon-nav-swarm",
       "icon-nav-diff",
       "icon-nav-approvals",
       "icon-nav-settings",
@@ -432,6 +464,91 @@ describe("Vector button icons", () => {
     }
     expect(app.texts().some((t) => t.includes("◧"))).toBe(false);
     expect(app.texts().some((t) => t.includes("🗑"))).toBe(false);
+  });
+
+  test("hides redundant toolbar text labels and shows tooltips on hover", async () => {
+    const app = await open("./App.tsx", { ...DESKTOP, clock: {} });
+    await app.waitFor("id:titlebar-cmd-palette-btn");
+    await app.waitFor("id:titlebar-sidebar-btn");
+    await app.waitFor("id:chat-send-btn");
+
+    // Old visible labels on icon-only toolbar/header buttons should no longer render statically.
+    expect(app.texts()).not.toContain("Commands");
+    expect(app.texts()).not.toContain("Add Image");
+    expect(app.texts()).not.toContain("Path");
+    expect(app.texts()).not.toContain("Send");
+    expect(app.texts()).not.toContain("Refresh");
+
+    // Hovering command palette button shows its tooltip after the delay.
+    await app.hover("id:titlebar-cmd-palette-btn");
+    await app.clock!.runFor(500);
+    await app.waitUntil(() => app.texts().includes("Open Command Palette"), { timeout: 5000 });
+
+    // Hovering sidebar toggle shows Collapse sidebar when expanded, Expand sidebar when collapsed.
+    await app.hover("id:titlebar-sidebar-btn");
+    await app.clock!.runFor(500);
+    await app.waitUntil(() => app.texts().includes("Collapse sidebar"), { timeout: 5000 });
+
+    await app.press("id:titlebar-sidebar-btn");
+    await app.waitUntil(() => !app.shows("id:workspaces-section"), { timeout: 5000 });
+    await app.hover("id:titlebar-cmd-palette-btn");
+    await app.hover("id:titlebar-sidebar-btn");
+    await app.clock!.runFor(500);
+    await app.waitUntil(() => app.texts().includes("Expand sidebar"), { timeout: 5000 });
+  });
+});
+
+describe("Collapsible left sidebar (Ctrl+B)", () => {
+  test("collapses and expands via Ctrl+B even when chat input is focused, via titlebar button, and persists state", async () => {
+    const app = await open("./App.tsx", { ...DESKTOP, clock: {} });
+    await app.waitFor("id:workspaces-section");
+    await app.waitFor("id:main-detail-panel");
+
+    // Toggle button sits on the right side of the titlebar, immediately beside the command palette button.
+    const sidebarBtn = app.layout("id:titlebar-sidebar-btn");
+    const cmdBtn = app.layout("id:titlebar-cmd-palette-btn");
+    expect(sidebarBtn).not.toBeNull();
+    expect(cmdBtn).not.toBeNull();
+    expect(sidebarBtn!.x).toBeGreaterThan(600);
+    expect(sidebarBtn!.x).toBeLessThan(cmdBtn!.x);
+    expect(cmdBtn!.x - sidebarBtn!.x).toBeLessThan(60);
+
+    const detailBefore = app.layout("id:main-detail-panel")!;
+    expect(detailBefore.x).toBeGreaterThanOrEqual(180);
+
+    // Focus the chat composer and press Ctrl+B (mod+b).
+    await app.type("id:chat-composer", "draft");
+    await app.keyboard.press("mod+b");
+    await app.waitUntil(() => !app.shows("id:workspaces-section"), { timeout: 5000 });
+    const detailAfter = app.layout("id:main-detail-panel")!;
+    expect(detailAfter.x).toBeLessThanOrEqual(4);
+    expect(detailAfter.width).toBeGreaterThan(detailBefore.width + 150);
+    await app.waitUntil(() => app.storage()["zycode.sidebarCollapsed"] === "true", {
+      timeout: 5000,
+    });
+
+    // Press Ctrl+B again to restore.
+    await app.keyboard.press("mod+b");
+    await app.waitUntil(() => app.shows("id:workspaces-section"), { timeout: 5000 });
+    await app.waitUntil(() => app.storage()["zycode.sidebarCollapsed"] === "false", {
+      timeout: 5000,
+    });
+
+    // Titlebar toggle button also collapses and expands.
+    await app.press("id:titlebar-sidebar-btn");
+    await app.waitUntil(() => !app.shows("id:workspaces-section"), { timeout: 5000 });
+    await app.press("id:titlebar-sidebar-btn");
+    await app.waitUntil(() => app.shows("id:workspaces-section"), { timeout: 5000 });
+
+    // Restores collapsed state from storage on launch.
+    const restored = await open("./App.tsx", {
+      ...DESKTOP,
+      storage: { "zycode.sidebarCollapsed": "true" },
+    });
+    await restored.waitFor("id:main-detail-panel");
+    expect(restored.shows("id:workspaces-section")).toBe(false);
+    await restored.keyboard.press("mod+b");
+    await restored.waitUntil(() => restored.shows("id:workspaces-section"), { timeout: 5000 });
   });
 });
 

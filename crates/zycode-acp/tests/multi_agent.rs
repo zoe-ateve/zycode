@@ -507,6 +507,18 @@ async fn a_swarm_runs_its_board_and_a_fix_round() {
         titles[1].starts_with("write (workflow sub-agent in"),
         "{titles:?}"
     );
+    // X16: the swarm call itself has no pi/origin; the worker's write carries actor/taskId/parentToolCallId.
+    assert!(asked[0]["_meta"].get("pi/origin").is_none(), "{}", asked[0]);
+    let swarm_call_id = starts[0]["toolCallId"].as_str().unwrap();
+    assert_eq!(
+        asked[1]["_meta"]["pi/origin"],
+        json!({
+            "kind": "subagent",
+            "actor": "w1",
+            "taskId": "t1",
+            "parentToolCallId": swarm_call_id,
+        })
+    );
 
     let requests = requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 9);
@@ -552,11 +564,56 @@ async fn a_swarm_runs_its_board_and_a_fix_round() {
         "{text}"
     );
     assert!(text.contains("Result of t2 (w1):"), "{text}");
-    let last = client.updates("tool_call_update").pop().unwrap();
+    let all_updates = client.updates("tool_call_update");
+    let last = all_updates.last().unwrap().clone();
     assert_eq!(last["status"], "completed");
     assert!(
         last.to_string().contains("verifier PASS") || last.to_string().contains("Swarm finished"),
         "{last}"
+    );
+    // X16: final completed update does not store subagentEvents (Rule R5), while partial updates streamed them.
+    assert!(last["_meta"].get("pi/subagentEvents").is_none(), "{last}");
+    let streamed: Vec<Value> = all_updates
+        .iter()
+        .filter_map(|u| u["_meta"]["pi/subagentEvents"].as_array())
+        .flatten()
+        .cloned()
+        .collect();
+    assert!(
+        !streamed.is_empty(),
+        "expected X16 pi/subagentEvents in partial updates"
+    );
+    assert!(
+        streamed
+            .windows(2)
+            .all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64()),
+        "seqs must be strictly monotonic: {streamed:?}"
+    );
+    assert!(
+        streamed.iter().any(|e| e["kind"] == "status"
+            && e["actor"] == "w1"
+            && e["taskId"] == "t1"
+            && e["state"] == "started"),
+        "{streamed:?}"
+    );
+    assert!(
+        streamed
+            .iter()
+            .any(|e| e["kind"] == "tool_end" && e["actor"] == "w1" && e["toolName"] == "write"),
+        "{streamed:?}"
+    );
+    assert!(
+        streamed.iter().any(|e| e["kind"] == "text_delta"
+            && e["actor"] == "w1"
+            && e["text"].as_str().unwrap_or("").contains("Wrote note.txt.")),
+        "{streamed:?}"
+    );
+    assert!(
+        streamed.iter().any(|e| e["kind"] == "status"
+            && e["actor"] == "verifier"
+            && e["state"] == "verifier_done"
+            && e["detail"] == "PASS"),
+        "{streamed:?}"
     );
     // X14: the final card has the whole board; a card while it ran had t1 in hand.
     let card = &last["_meta"]["pi/progress"];
@@ -571,7 +628,7 @@ async fn a_swarm_runs_its_board_and_a_fix_round() {
         .collect();
     assert_eq!(ids, ["t1", "t2", "fix1-1"]);
     assert!(
-        client.updates("tool_call_update").iter().any(|u| {
+        all_updates.iter().any(|u| {
             u["_meta"]["pi/progress"]["tasks"][0]
                 == json!({"id": "t1", "title": "write the note", "status": "doing", "worker": "w1"})
         }),
@@ -637,4 +694,102 @@ async fn two_workers_take_two_free_tasks() {
         .unwrap()
         .to_string();
     assert!(result.contains("Verifier: PASS"), "{result}");
+}
+
+/// The reviewer sample of `docs/PDD-KIT.md`, with a gateway id `<provider>/<family>/<model>`:
+/// the definition loads from the home `agents` folder, the sub-agent asks the session's endpoint
+/// for the model after the provider, and it has only the tools that the sample lists.
+#[tokio::test]
+async fn the_reviewer_sample_of_the_pdd_kit_page_runs_on_the_gateway_model() {
+    // A Windows checkout can have CRLF line ends.
+    let page = include_str!("../../../docs/PDD-KIT.md").replace("\r\n", "\n");
+    let sample = page
+        .split("```markdown\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n```").next())
+        .expect("the page has the reviewer sample");
+    assert!(sample.contains("name: pdd-reviewer-a"), "{sample}");
+    let definition = sample.replace("<provider>/<family-a>/<model>", "openai/family-a/model-a");
+    assert!(
+        definition.contains("model: openai/family-a/model-a"),
+        "{definition}"
+    );
+
+    let (url, requests) = fake_model(vec![
+        tool_calls(&[(
+            "task",
+            json!({"description": "Review the plan", "prompt": "Review plans/a.md.", "agent": "pdd-reviewer-a"}),
+        )]),
+        text_reply("No problems found."),
+        text_reply("done"),
+    ])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    agent_toml(home.path(), &url, "ask");
+    std::fs::create_dir(home.path().join("agents")).unwrap();
+    std::fs::write(home.path().join("agents/pdd-reviewer-a.md"), definition).unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let mut client = Client::spawn(
+        home.path(),
+        json!({"outcome": "selected", "optionId": "allow-once"}),
+    );
+    client
+        .call("initialize", json!({"protocolVersion": 1}))
+        .await;
+    let new = client
+        .call("session/new", json!({"cwd": work, "mcpServers": []}))
+        .await;
+    let session = new["result"]["sessionId"].as_str().unwrap().to_string();
+    let result = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]}),
+        )
+        .await;
+    assert_eq!(result["result"]["stopReason"], "end_turn");
+
+    let requests = requests.lock().unwrap().clone();
+    // The session's prompt names the definition, so the model can pick it.
+    assert!(
+        requests[0].to_string().contains("pdd-reviewer-a"),
+        "{}",
+        requests[0]
+    );
+    // The sub-agent: the gateway's model id, the sample's tools, the sample's prompt.
+    assert_eq!(requests[1]["model"], "family-a/model-a");
+    assert_eq!(
+        tool_names(&requests[1]),
+        ["read", "bash", "grep", "find", "ls"]
+    );
+    assert!(
+        requests[1]
+            .to_string()
+            .contains("You review work of another agent for PDD Kit."),
+        "{}",
+        requests[1]
+    );
+    let last = client.updates("tool_call_update").pop().unwrap();
+    assert!(last.to_string().contains("No problems found."), "{last}");
+}
+
+/// The `agent.toml` of `docs/PDD-KIT.md` reads with no note: the skills it disables, the bridge
+/// on, the project trusted, the longer time for Auto.
+#[test]
+fn the_agent_toml_of_the_pdd_kit_page_reads_with_no_note() {
+    // A Windows checkout can have CRLF line ends.
+    let page = include_str!("../../../docs/PDD-KIT.md").replace("\r\n", "\n");
+    let toml = page
+        .split("```toml\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n```").next())
+        .expect("the page has an agent.toml");
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("agent.toml"), toml).unwrap();
+    let config = zycode_acp::config::load_config(home.path());
+    assert!(config.notes.is_empty(), "{:?}", config.notes);
+    assert_eq!(config.skills_dirs.len(), 3);
+    assert_eq!(config.disabled_skills.len(), 14);
+    assert!(config.pdd_kit.enabled && config.pdd_kit.mcp && !config.pdd_kit.pldb);
+    assert_eq!(config.auto.bash_timeout_seconds, 1200.0);
 }

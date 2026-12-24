@@ -92,7 +92,12 @@ pub struct PythonWorkerConfig {
 /// `PythonWorkerConfig::extra_env`.
 pub const WARM_STANDBY_ENV: &str = "ZYCODE_WARM_STANDBY";
 
-const VALID_PERMISSION_MODES: &[&str] = &["ask", "auto", "always-approve"];
+/// Plan mode of the agent. It is on top of a permission mode; the daemon keeps it in
+/// `SessionMeta::permission_mode`, as the agent lists it.
+pub const PLAN_MODE: &str = "plan";
+/// Leaves Plan mode and keeps the permission mode under it (a value for a change only).
+const LEAVE_PLAN_MODE: &str = "default";
+const VALID_PERMISSION_MODES: &[&str] = &["ask", "auto", "always-approve", PLAN_MODE];
 const VALID_THINKING_LEVELS: &[&str] = &["max", "xhigh", "high", "medium", "low", "minimal", "off"];
 /// The models the mock engine offers, `(id, name)`.
 const MOCK_MODELS: &[(&str, &str)] = &[("mock-small", "Mock small"), ("mock-large", "Mock large")];
@@ -226,6 +231,20 @@ impl PythonWorkerConfig {
             }
         }
         program("pi-rust".to_owned())
+    }
+
+    /// Whether [`Self::program`] names a file that is there: the path itself, or for a bare
+    /// name a file of that name in a folder of `PATH`. It does not start the program.
+    pub fn program_exists(&self) -> bool {
+        let program = Path::new(&self.program);
+        if program.components().count() > 1 {
+            return program.is_file();
+        }
+        let name = format!("{}{}", self.program, std::env::consts::EXE_SUFFIX);
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path)
+                .any(|dir| dir.join(&self.program).is_file() || dir.join(&name).is_file())
+        })
     }
 }
 
@@ -369,10 +388,39 @@ impl SessionWorker {
         }
     }
 
+    /// Open the page of a tool call (`X17`). The mock engine has none.
+    pub async fn open_mcp_app(
+        &self,
+        req: &zycode_protocol::McpAppOpenRequest,
+    ) -> Result<zycode_protocol::McpAppOpenResponse, EngineError> {
+        match self {
+            Self::Python(w) => w.open_mcp_app(req).await,
+            Self::Mock(_) => Err(no_mcp_apps()),
+        }
+    }
+
+    pub async fn close_mcp_app(&self, app_id: &str) -> Result<bool, EngineError> {
+        match self {
+            Self::Python(w) => w.close_mcp_app(app_id).await,
+            Self::Mock(_) => Err(no_mcp_apps()),
+        }
+    }
+
     pub async fn set_permission_mode(&self, mode: String) -> Result<String, EngineError> {
         match self {
             Self::Python(w) => w.set_permission_mode(mode).await,
             Self::Mock(w) => w.set_permission_mode(mode).await,
+        }
+    }
+
+    /// Change the permission mode and keep Plan mode on, if it is on.
+    pub async fn set_base_permission_mode(&self, mode: String) -> Result<String, EngineError> {
+        match self {
+            Self::Python(w) => w.set_base_permission_mode(mode).await,
+            Self::Mock(w) => match w.bus.permission_mode().await.as_str() {
+                PLAN_MODE => Ok(PLAN_MODE.to_owned()),
+                _ => w.set_permission_mode(mode).await,
+            },
         }
     }
 
@@ -729,7 +777,9 @@ impl PreparedPythonChild {
                         "_meta": {
                             "pi/capabilities": {
                                 "steer": true,
-                                "btw": true
+                                "btw": true,
+                                // X17: a local client can open the page of an MCP tool.
+                                "mcpApps": true
                             }
                         }
                     }
@@ -797,6 +847,15 @@ pub struct PythonAcpWorker {
     _child: Mutex<Child>,
 }
 
+/// How [`PythonAcpWorker::from_prepared`] opens the session.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenOptions {
+    /// `session/load` of a saved chat, not `session/new`.
+    pub load_existing: bool,
+    /// The session has no Plan mode (register item X7, `planMode`): a remote client opens it.
+    pub no_plan: bool,
+}
+
 impl PythonAcpWorker {
     pub async fn start(
         cfg: &PythonWorkerConfig,
@@ -815,7 +874,7 @@ impl PythonAcpWorker {
             session_id,
             bus,
             initial_permission_mode,
-            false,
+            OpenOptions::default(),
         )
         .await
     }
@@ -837,7 +896,10 @@ impl PythonAcpWorker {
             session_id,
             bus,
             initial_permission_mode,
-            true,
+            OpenOptions {
+                load_existing: true,
+                ..Default::default()
+            },
         )
         .await
     }
@@ -849,8 +911,12 @@ impl PythonAcpWorker {
         session_id: String,
         bus: Arc<SessionBus>,
         initial_permission_mode: Option<&str>,
-        load_existing: bool,
+        options: OpenOptions,
     ) -> Result<Arc<Self>, EngineError> {
+        let OpenOptions {
+            load_existing,
+            no_plan,
+        } = options;
         validate_initial_permission_mode(initial_permission_mode)?;
         if prepared.exited.load(Ordering::SeqCst) {
             return Err(enrich_startup_error(
@@ -898,6 +964,9 @@ impl PythonAcpWorker {
         } else if initial_permission_mode == Some("auto") {
             session_meta.insert("autoMode".to_owned(), json!(true));
         }
+        if no_plan {
+            session_meta.insert("planMode".to_owned(), json!(false));
+        }
         let open_resp = if load_existing {
             match worker
                 .request(
@@ -942,10 +1011,10 @@ impl PythonAcpWorker {
         // If the caller explicitly requested a permission_mode (e.g. "ask" overriding agent.toml),
         // push it to the live ACP session so agent and SessionMeta stay strictly aligned (Item 5).
         if let Some(requested_mode) = initial_permission_mode {
-            let current_mode = bus.snapshot().await.session_meta.permission_mode;
-            if current_mode != requested_mode {
+            // A session that was planning goes on planning: the caller asks for the mode under it.
+            if bus.permission_mode().await != requested_mode {
                 worker
-                    .set_permission_mode(requested_mode.to_owned())
+                    .set_base_permission_mode(requested_mode.to_owned())
                     .await?;
             }
         }
@@ -1001,16 +1070,18 @@ impl PythonAcpWorker {
             .map(ToString::to_string)
             .unwrap_or_else(|| tool_name.clone());
         let (kind, options) = classify_permission_request(&params);
+        let origin = zycode_protocol::approval_origin_from_meta(params.pointer("/toolCall/_meta"));
 
         let (_env, rx) = self
             .bus
-            .request_approval_with_options(
+            .request_approval_with_origin(
                 request_id,
                 kind,
                 tool_name,
                 summary,
                 params.clone(),
                 options,
+                origin,
             )
             .await;
 
@@ -1214,33 +1285,56 @@ impl PythonAcpWorker {
     }
 
     pub async fn set_permission_mode(&self, mode: String) -> Result<String, EngineError> {
-        if !VALID_PERMISSION_MODES.contains(&mode.as_str()) {
-            return Err(EngineError::Rpc {
-                code: zycode_protocol::error_codes::INVALID_PARAMS,
-                message: format!("unknown permission mode: {mode}"),
-            });
+        if mode != LEAVE_PLAN_MODE {
+            validate_initial_permission_mode(Some(&mode))?;
         }
         if mode == "always-approve" {
-            // `session/set_mode` only accepts `ask` and `auto`; `always-approve` uses the ACP
-            // extension notification `_pi/yolo_mode_changed` (matching `pi_agent_cli/agent.py`).
-            self.send_frame(&json!({
-                "jsonrpc": "2.0",
-                "method": "_pi/yolo_mode_changed",
-                "params": { "permission_mode": "always-approve" }
-            }))
-            .await?;
+            // `session/set_mode` takes no `always-approve`; that is the ACP extension
+            // notification `_pi/yolo_mode_changed` (matching `pi_agent_cli/agent.py`). It
+            // changes only the mode under Plan mode, so Plan mode is left first.
+            if self.bus.permission_mode().await == PLAN_MODE {
+                self.request_mode(LEAVE_PLAN_MODE).await?;
+            }
+            self.notify_base_mode(&mode).await?;
         } else {
-            self.request(
-                "session/set_mode",
-                json!({
-                    "sessionId": self.session_id,
-                    "modeId": mode
-                }),
-            )
-            .await?;
+            self.request_mode(&mode).await?;
+            if mode == LEAVE_PLAN_MODE {
+                // The agent told the mode in an update before its answer.
+                return Ok(self.bus.permission_mode().await);
+            }
         }
         self.bus.set_permission_mode(mode.clone()).await;
         Ok(mode)
+    }
+
+    /// Change the permission mode and keep Plan mode on, if it is on.
+    pub async fn set_base_permission_mode(&self, mode: String) -> Result<String, EngineError> {
+        if self.bus.permission_mode().await != PLAN_MODE || mode == PLAN_MODE {
+            return self.set_permission_mode(mode).await;
+        }
+        validate_initial_permission_mode(Some(&mode))?;
+        self.notify_base_mode(&mode).await?;
+        Ok(PLAN_MODE.to_owned())
+    }
+
+    /// ACP `session/set_mode`.
+    async fn request_mode(&self, mode: &str) -> Result<Value, EngineError> {
+        self.request(
+            "session/set_mode",
+            json!({ "sessionId": self.session_id, "modeId": mode }),
+        )
+        .await
+    }
+
+    /// `_pi/yolo_mode_changed`: the permission mode of the session, under Plan mode when that
+    /// is on. The agent process has this one session.
+    async fn notify_base_mode(&self, mode: &str) -> Result<(), EngineError> {
+        self.send_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "_pi/yolo_mode_changed",
+            "params": { "permission_mode": mode }
+        }))
+        .await
     }
 
     pub async fn set_thinking_level(&self, level: String) -> Result<String, EngineError> {
@@ -1419,6 +1513,40 @@ impl PythonAcpWorker {
             params["count"] = Value::String(count);
         }
         self.request("_pi/session/context", params).await
+    }
+
+    /// `_pi/session/mcp_app_open` (register `X17`).
+    pub async fn open_mcp_app(
+        &self,
+        req: &zycode_protocol::McpAppOpenRequest,
+    ) -> Result<zycode_protocol::McpAppOpenResponse, EngineError> {
+        let mut params = json!({
+            "sessionId": self.session_id,
+            "toolCallId": req.tool_call_id,
+            "browser": req.browser,
+        });
+        for (key, value) in [("theme", &req.theme), ("locale", &req.locale)] {
+            if let Some(value) = value {
+                params[key] = Value::String(value.clone());
+            }
+        }
+        let answer = self.request("_pi/session/mcp_app_open", params).await?;
+        Ok(serde_json::from_value(answer)?)
+    }
+
+    /// `_pi/session/mcp_app_close` (register `X17`). `false`: it was not open.
+    pub async fn close_mcp_app(&self, app_id: &str) -> Result<bool, EngineError> {
+        let params = json!({ "sessionId": self.session_id, "appId": app_id });
+        let answer = self.request("_pi/session/mcp_app_close", params).await?;
+        Ok(answer.get("closed").and_then(Value::as_bool) == Some(true))
+    }
+}
+
+/// The answer of an engine with no pages of MCP tools (`X17`).
+fn no_mcp_apps() -> EngineError {
+    EngineError::Rpc {
+        code: zycode_protocol::error_codes::METHOD_NOT_FOUND,
+        message: "Method not found".to_owned(),
     }
 }
 
@@ -2054,9 +2182,10 @@ async fn handle_acp_notification(
                                     .map(str::to_owned)
                             })
                             .unwrap_or_default();
-                        // X14 and X15: the stored card and result blocks of the call.
+                        // X14, X15, and X16: stored card, result blocks, and bounded sub-agent events.
                         let progress = zycode_protocol::ToolProgress::from_meta(meta);
                         let blocks = zycode_protocol::blocks_from_meta(meta);
+                        let subagent_events = zycode_protocol::subagent_events_from_meta(meta);
                         if let Some(rec) =
                             acc.tool_calls.iter_mut().find(|tc| tc.tool_call_id == id)
                         {
@@ -2065,6 +2194,14 @@ async fn handle_acp_notification(
                             }
                             if !blocks.is_empty() {
                                 rec.blocks = blocks;
+                            }
+                            if !subagent_events.is_empty() {
+                                zycode_protocol::apply_subagent_events(
+                                    &mut rec.subagent_events,
+                                    &mut rec.subagent_usage,
+                                    &mut rec.subagent_events_dropped,
+                                    &subagent_events,
+                                );
                             }
                             rec.status = status.to_owned();
                             if exit_code.is_some() {
@@ -2078,6 +2215,17 @@ async fn handle_acp_notification(
                             }
                             rec.finished_at_ms = Some(now_unix_ms());
                         } else {
+                            let mut retained_events = Vec::new();
+                            let mut retained_usage = Vec::new();
+                            let mut retained_dropped = 0u64;
+                            if !subagent_events.is_empty() {
+                                zycode_protocol::apply_subagent_events(
+                                    &mut retained_events,
+                                    &mut retained_usage,
+                                    &mut retained_dropped,
+                                    &subagent_events,
+                                );
+                            }
                             acc.tool_calls.push(ToolCallRecord {
                                 tool_call_id: id,
                                 title: "tool".to_owned(),
@@ -2087,6 +2235,9 @@ async fn handle_acp_notification(
                                 diffs,
                                 progress,
                                 blocks,
+                                subagent_events: retained_events,
+                                subagent_usage: retained_usage,
+                                subagent_events_dropped: retained_dropped,
                                 started_at_ms: now_unix_ms(),
                                 finished_at_ms: Some(now_unix_ms()),
                                 ..Default::default()
@@ -2097,14 +2248,13 @@ async fn handle_acp_notification(
                     if !active_turn {
                         return;
                     }
+                    let finished = status == "completed" || status == "failed";
                     // X14: the card of a sub-agent tool goes out before its text, so the
-                    // snapshot that the text brings already holds it.
+                    // snapshot that the text brings already holds it. Unchanged intermediate cards
+                    // are suppressed so high-rate X16 streams do not double every frame.
                     if let Some(progress) = zycode_protocol::ToolProgress::from_meta(meta) {
-                        bus.emit(SessionEventKind::ToolProgress {
-                            tool_call_id: id.clone(),
-                            progress: Some(progress),
-                        })
-                        .await;
+                        bus.emit_tool_progress_if_changed(id.clone(), progress, finished)
+                            .await;
                     }
                     // X15: the result blocks, before the end of the call.
                     let blocks = zycode_protocol::blocks_from_meta(meta);
@@ -2115,7 +2265,23 @@ async fn handle_acp_notification(
                         })
                         .await;
                     }
-                    let finished = status == "completed" || status == "failed";
+                    // X17: the page of an MCP tool, before the end of the call.
+                    if let Some(app) = zycode_protocol::mcp_app_from_meta(meta) {
+                        bus.emit(SessionEventKind::ToolMcpApp {
+                            tool_call_id: id.clone(),
+                            app,
+                        })
+                        .await;
+                    }
+                    // X16: live sub-agent transcript/usage events, before the end of the call.
+                    let subagent_events = zycode_protocol::subagent_events_from_meta(meta);
+                    if !subagent_events.is_empty() {
+                        bus.emit(SessionEventKind::SubagentEvents {
+                            tool_call_id: id.clone(),
+                            events: subagent_events,
+                        })
+                        .await;
+                    }
                     // The progress text of a tool that is not `bash` (the lines of `task` and
                     // `swarm`): each update holds the whole text, so only its new lines go out.
                     let streamed = if finished {
@@ -2464,6 +2630,62 @@ impl MockWorker {
             } else {
                 format!("Rejected ({decision}) command `{cmd}`.")
             }
+        } else if let Some(title) = text.strip_prefix("/plan-approve ") {
+            // The question of Plan mode (`submit_plan`), as the agent sends it under `ask`. A
+            // yes ends Plan mode.
+            let title = title.trim().to_owned();
+            let options = [
+                ("approve-plan", "Start implementing", "allow_once"),
+                ("approve-plan-auto", "Approve, and use Auto", "allow_always"),
+                ("keep-planning", "Keep planning", "reject_once"),
+            ];
+            let title = format!("Plan: {title}");
+            let input = json!({ "plan": format!("# {title}\n\n1. Read the code.\n") });
+            let (_env, rx) = self
+                .bus
+                .request_approval_with_options(
+                    format!("req-plan-{}", uuid::Uuid::now_v7()),
+                    ApprovalKind::ToolCall,
+                    title.clone(),
+                    input.to_string(),
+                    json!({
+                        "toolCall": {
+                            "toolCallId": format!("tc-{}", uuid::Uuid::now_v7()),
+                            "title": title,
+                            "kind": "switch_mode",
+                            "rawInput": input,
+                            "_meta": { "pi/toolName": "submit_plan" },
+                        },
+                        "options": options.map(|(id, name, kind)| {
+                            json!({ "optionId": id, "name": name, "kind": kind })
+                        }),
+                    }),
+                    options
+                        .map(|(id, name, kind)| ApprovalOption {
+                            option_id: id.to_owned(),
+                            name: name.to_owned(),
+                            kind: kind.to_owned(),
+                        })
+                        .to_vec(),
+                )
+                .await;
+            let decision = rx.await.unwrap_or_else(|_| "cancelled".to_owned());
+            let mode = match decision.as_str() {
+                "cancelled" => return self.finish_cancelled().await,
+                "approve-plan" | "allow_once" => Some("ask"),
+                "approve-plan-auto" | "allow_always" => Some("auto"),
+                _ => None,
+            };
+            let msg = if let Some(mode) = mode {
+                self.bus.set_permission_mode(mode.to_owned()).await;
+                format!("The plan is approved ({mode}).")
+            } else {
+                "The plan is not approved.".to_owned()
+            };
+            self.bus
+                .emit(SessionEventKind::TextDelta { delta: msg.clone() })
+                .await;
+            msg
         } else if let Some(question) = text.strip_prefix("/ask ") {
             // A form question (`ask_user_question`) with two options, as the agent sends it.
             let question = question.trim().to_owned();
@@ -2790,12 +3012,13 @@ impl MockWorker {
     }
 
     pub async fn set_permission_mode(&self, mode: String) -> Result<String, EngineError> {
-        if !VALID_PERMISSION_MODES.contains(&mode.as_str()) {
-            return Err(EngineError::Rpc {
-                code: zycode_protocol::error_codes::INVALID_PARAMS,
-                message: format!("unknown permission mode: {mode}"),
-            });
-        }
+        // The mock has no mode under Plan mode: leaving it gives `ask`.
+        let mode = match mode.as_str() {
+            LEAVE_PLAN_MODE if self.bus.permission_mode().await == PLAN_MODE => "ask".to_owned(),
+            LEAVE_PLAN_MODE => return Ok(self.bus.permission_mode().await),
+            _ => mode,
+        };
+        validate_initial_permission_mode(Some(&mode))?;
         self.bus.set_permission_mode(mode.clone()).await;
         Ok(mode)
     }
@@ -3458,6 +3681,69 @@ mod tests {
             [
                 "update \"w1 start t1: a\\n\"",
                 "blocks s1 Board|Task|t1 a",
+                "end Some(\"Swarm finished.\")",
+            ]
+        );
+    }
+
+    /// X16: `_meta["pi/subagentEvents"]` emits `SubagentEvents` before `ToolEnd`; unknown kinds
+    /// are filtered out.
+    #[tokio::test]
+    async fn subagent_events_in_meta_go_out_before_tool_end() {
+        let bus = steer_bus();
+        let text =
+            |t: &str| json!([{ "type": "content", "content": { "type": "text", "text": t } }]);
+        let events = events_of(
+            &bus,
+            vec![
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "s1",
+                    "status": "in_progress",
+                    "content": text("w1 start t1: a"),
+                    "_meta": {
+                        "pi/subagentEvents": [
+                            { "seq": 1, "actor": "w1", "taskId": "t1", "kind": "unknown_future" },
+                            { "seq": 2, "actor": "w1", "taskId": "t1", "kind": "text_delta", "text": "reading" }
+                        ]
+                    }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "s1",
+                    "status": "completed",
+                    "content": text("Swarm finished."),
+                    "_meta": {
+                        "pi/subagentEvents": [
+                            { "seq": 3, "actor": "w1", "taskId": "t1", "kind": "status", "state": "done" }
+                        ]
+                    }
+                }),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|e| match e {
+                SessionEventKind::SubagentEvents {
+                    tool_call_id,
+                    events,
+                } => format!(
+                    "subagent {tool_call_id} len={} seq={}",
+                    events.len(),
+                    events[0].seq
+                ),
+                SessionEventKind::ToolUpdate { chunk, .. } => format!("update {chunk:?}"),
+                SessionEventKind::ToolEnd { output, .. } => format!("end {output:?}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "subagent s1 len=1 seq=2",
+                "update \"w1 start t1: a\\n\"",
+                "subagent s1 len=1 seq=3",
                 "end Some(\"Swarm finished.\")",
             ]
         );

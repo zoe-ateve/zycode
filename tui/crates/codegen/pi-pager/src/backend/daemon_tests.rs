@@ -121,6 +121,14 @@ impl DaemonApi for Faulty {
         self.inner.set_permission_mode(session_id, mode).await
     }
 
+    async fn set_base_permission_mode(
+        &self,
+        session_id: &str,
+        mode: &str,
+    ) -> Result<String, ClientError> {
+        self.inner.set_base_permission_mode(session_id, mode).await
+    }
+
     async fn set_model(&self, session_id: &str, model: &str) -> Result<String, ClientError> {
         self.inner.set_model(session_id, model).await
     }
@@ -874,6 +882,36 @@ async fn a_daemon_that_starts_again_gets_the_session_again() {
     h.pager.wait_for("text mock-echo: after").await;
 }
 
+/// Shift+Tab to Plan and back: the daemon's session is in Plan mode, a change of the permission
+/// mode under it keeps it, and the pager is told each time.
+#[tokio::test]
+async fn plan_mode_goes_to_the_daemon_and_back() {
+    let mut h = Harness::start().await;
+    let session = h.new_session("plan-1").await;
+    let set = |mode: &'static str| acp::SetSessionModeRequest::new(session.clone(), mode);
+    let mode_of = |list: Vec<SessionMeta>| list[0].permission_mode.clone();
+
+    h.backend.set_session_mode(set("plan")).await.expect("plan");
+    h.pager.wait_for(r#""currentModeId":"plan""#).await;
+    let change = PermissionModeChanged {
+        yolo_mode: false,
+        auto_mode: true,
+        permission_mode: "auto".into(),
+    };
+    h.backend
+        .permission_mode_changed(change)
+        .await
+        .expect("the mode under Plan mode");
+    assert_eq!(mode_of(h.api.live_sessions().await.unwrap()), "plan");
+
+    h.backend
+        .set_session_mode(set("default"))
+        .await
+        .expect("leave Plan mode");
+    h.pager.wait_for(r#""currentModeId":"ask""#).await;
+    assert_eq!(mode_of(h.api.live_sessions().await.unwrap()), "ask");
+}
+
 #[tokio::test]
 async fn a_quit_detaches_and_the_session_goes_on_in_the_daemon() {
     let h = Harness::start().await;
@@ -914,24 +952,15 @@ async fn the_pager_gets_the_end_of_its_turn_after_it_handled_the_turn_events() {
     let (out, mut rx) = mpsc::unbounded_channel();
     let sink = Sink::new(out);
     let (_commands, commands) = mpsc::unbounded_channel();
-    let mut pump = Pump {
-        session_id: "s1".to_owned(),
-        cwd: h.cwd.to_string_lossy().into_owned(),
-        api: h.api.clone(),
-        sink: sink.clone(),
-        metas: Arc::new(Mutex::new(HashMap::new())),
-        translator: Translator::new("s1"),
-        epoch: None,
-        last_seq: 0,
-        asked: HashMap::new(),
-        asked_forms: HashMap::new(),
-        own: VecDeque::new(),
-        advertised: true,
-        commands,
-        events: None,
-    };
+    let cwd = h.cwd.to_string_lossy();
+    let mut pump = Pump::new("s1", &cwd, h.api.clone(), sink.clone(), commands);
     let (done, mut done_rx) = oneshot::channel();
-    pump.own.push_back((1, done));
+    let own = Command::Own {
+        id: 1,
+        text: "hello".to_owned(),
+        done,
+    };
+    assert!(pump.on_command(Some(own)).await.is_continue());
 
     // The turn's last text is with the pager, which has not handled it yet.
     let text = daemon_map::from_json(json!({
@@ -955,6 +984,9 @@ async fn the_pager_gets_the_end_of_its_turn_after_it_handled_the_turn_events() {
         .await
         .expect("the turn did not end")
         .expect("the end");
+    let PromptEnd::Turn(end) = end else {
+        panic!("no end of a turn");
+    };
     assert_eq!(end.stop_reason, "end_turn");
 }
 
@@ -977,3 +1009,6 @@ async fn a_new_session_runs_on_the_engine_of_zypi() {
         .expect("the session is in the daemon");
     assert_eq!(meta.engine, "rust");
 }
+
+#[path = "daemon_remote_tests.rs"]
+mod remote;

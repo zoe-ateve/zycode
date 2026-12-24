@@ -230,8 +230,8 @@ pub(super) fn set_yolo_mode_inner(app: &mut AppView, new: bool) {
     agent.session.yolo_mode = new;
 
     // In Plan mode the open questions are Plan mode's own, and always-approve does not answer
-    // them: the user does.
-    if new && !agent.in_plan_mode() {
+    // them: the user does. The user answers those of another computer too.
+    if new && app.yolo_answers && !agent.in_plan_mode() {
         // YOLO ON: auto-approve all queued permissions. Drain runs
         // even on idempotent re-dispatch. Prefers `AllowOnce`; falls
         // back to `Cancelled` (never `AllowAlways`).
@@ -546,8 +546,8 @@ pub(super) fn active_agent_plan_nudge_state(app: &AppView) -> (bool, bool) {
 /// `plan_mode_active` (confirmed by ACP). This prevents double-sends when
 /// the user presses Shift+Tab faster than the ACP round-trip.
 ///
-/// When Plan is not offered (`plan_mode_gate` off, the case for `zypi attach`) the
-/// ring is [`dispatch_cycle_mode_without_plan`] instead.
+/// When Plan is not offered (`plan_mode_gate` off) the ring is
+/// [`dispatch_cycle_mode_without_plan`] instead.
 fn dispatch_cycle_mode_inner(app: &mut AppView) -> Vec<Effect> {
     if !app.plan_mode_gate {
         return dispatch_cycle_mode_without_plan(app);

@@ -63,7 +63,7 @@ from acp.schema import (
 )
 from pydantic import ValidationError
 
-from pi_agent_cli import plan_mode
+from pi_agent_cli import mcp_apps, plan_mode
 from pi_agent_cli._version import AGENT_NAME, AGENT_TITLE, DISTRIBUTION, installed_version
 from pi_agent_cli.auth_methods import (
     SETUP_METHOD_ID,
@@ -198,6 +198,13 @@ def _client_supports_btw(capabilities: ClientCapabilities | None) -> bool:
     return isinstance(pi_caps, Mapping) and pi_caps.get("btw") is True
 
 
+def _client_shows_mcp_apps(capabilities: ClientCapabilities | None) -> bool:
+    """Whether the client can show the pages of MCP tools (X17)."""
+    meta = (capabilities.field_meta or {}) if capabilities is not None else {}
+    pi_caps = meta.get("pi/capabilities")
+    return isinstance(pi_caps, Mapping) and pi_caps.get(mcp_apps.APPS_CAPABILITY) is True
+
+
 def _client_supports_form_questions(capabilities: ClientCapabilities | None) -> bool:
     """Whether the client can show a form question (``clientCapabilities.elicitation.form``,
     ACP unstable): then the sessions get ``ask_user_question``."""
@@ -330,7 +337,13 @@ class PiAcpAgent(Agent):
         self._mode_lock = asyncio.Lock()
         # Plan mode of each open session (``plan_mode``), on top of its permission mode.
         self._plans: dict[str, PlanState] = {}
+        # The sessions that a client opened with ``_meta.planMode: false``: no Plan mode (the
+        # daemon, for a remote client).
+        self._no_plan: set[str] = set()
         # In-flight ephemeral ``/btw`` side-chat tasks keyed by ``(session_id, btw_id)``.
+        # X17: the tool calls of each session that have a page, and the pages that are open.
+        self._app_stores: dict[str, mcp_apps.AppStore] = {}
+        self._app_servers: dict[str, mcp_apps.AppServers] = {}
         self._btw_tasks: dict[
             tuple[str, str], tuple[asyncio.Task[Any] | None, BtwAbortController]
         ] = {}
@@ -391,6 +404,10 @@ class PiAcpAgent(Agent):
                     "progress": True,
                     # X15: result blocks in ``_meta["pi/blocks"]``, of the kinds listed.
                     "blocks": ["facts", "table", "files", "checklist"],
+                    # X16: live sub-agent stream and permission origin attribution.
+                    "subagentStream": True,
+                    # X17: the pages of MCP tools (``_meta["pi/mcpApp"]``).
+                    mcp_apps.APPS_CAPABILITY: self._shows_mcp_apps(),
                 }
             },
         )
@@ -556,6 +573,7 @@ class PiAcpAgent(Agent):
 
     def _release_session(self, session_id: str) -> AgentHarness | None:
         """Forget the in-memory state of *session_id* and return its harness, if any."""
+        self._end_mcp_apps(session_id)
         self._cancel_session_btw_tasks(session_id)
         self._session_models.pop(session_id, None)
         self._context_used.pop(session_id, None)
@@ -841,7 +859,94 @@ class PiAcpAgent(Agent):
             return await self._handle_btw_cancel(params)
         if method == CONTEXT_BREAKDOWN_METHOD:
             return await self._handle_context_breakdown(params)
+        if method == mcp_apps.OPEN_METHOD:
+            return await self._open_mcp_app(params)
+        if method == mcp_apps.CLOSE_METHOD:
+            return self._close_mcp_app(params)
         raise RequestError.method_not_found(method)
+
+    def _shows_mcp_apps(self) -> bool:
+        """``[mcp_apps] enabled`` is on, the client can show the pages (X17), and ``pi-mcp`` is
+        there to connect the servers."""
+        return self._config.mcp_apps and _client_shows_mcp_apps(self._client_capabilities)
+
+    def _end_mcp_apps(self, session_id: str) -> None:
+        self._app_stores.pop(session_id, None)
+        servers = self._app_servers.pop(session_id, None)
+        if servers is not None:
+            servers.close_all()
+
+    async def _open_mcp_app(self, params: dict[str, Any]) -> dict[str, Any]:
+        """X17 ``pi/session/mcp_app_open``: serve the page of a finished tool call, and say where.
+
+        ``sessionId`` and ``toolCallId`` are needed; ``theme``, ``locale``, ``browser`` and
+        ``embed`` say how it is shown (``mcp_apps.Look``).
+        """
+        method = mcp_apps.OPEN_METHOD
+        session_id = _needed_param(params, method, "sessionId", "session_id")
+        tool_call_id = _needed_param(params, method, "toolCallId", "tool_call_id")
+        harness = self._require_harness(session_id)
+        gone = RequestError.invalid_params({"reason": "app_gone", "method": method})
+        store = self._app_stores.get(session_id)
+        call = store.get(tool_call_id) if store is not None else None
+        servers = self._app_servers.get(session_id)
+        if call is None or servers is None:
+            raise gone
+
+        async def call_tool(
+            app: mcp_apps.AppCall, tool: str, arguments: dict[str, Any]
+        ) -> dict[str, Any]:
+            return await self._call_tool_for_page(harness, app, tool, arguments)
+
+        try:
+            page = mcp_apps.AppResource.from_read(
+                await call.connection.read_resource(call.resource_uri)
+            )
+            opened = await servers.open(
+                tool_call_id, call, page, mcp_apps.Look.from_params(params), call_tool
+            )
+        except OSError as error:
+            raise _app_failed(f"The page could not be served: {error}") from None
+        except Exception as error:
+            raise _app_failed(str(error)) from None
+        # The session may have ended while the page was read: nothing would end this one.
+        if self._app_servers.get(session_id) is not servers:
+            servers.close_all()
+            raise gone
+        return {
+            "appId": opened.id,
+            "url": opened.url,
+            "appUrl": opened.app_url,
+            "prefersBorder": opened.prefers_border,
+        }
+
+    def _close_mcp_app(self, params: dict[str, Any]) -> dict[str, Any]:
+        """X17 ``pi/session/mcp_app_close``."""
+        method = mcp_apps.CLOSE_METHOD
+        session_id = _needed_param(params, method, "sessionId", "session_id")
+        self._require_harness(session_id)
+        servers = self._app_servers.get(session_id)
+        app_id = _needed_param(params, method, "appId", "app_id")
+        return {"closed": servers is not None and servers.close(app_id)}
+
+    async def _call_tool_for_page(
+        self, harness: AgentHarness, app: mcp_apps.AppCall, tool: str, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        """A page of an MCP server calls a tool of that server: the same permission check as for
+        a call of the model, then the raw result."""
+        info = app.connection.tool(tool)
+        if info is None or not info.ui.app:
+            raise RuntimeError(f'The tool "{tool}" is not for pages.')
+        verdict = await harness.check_tool_call(
+            f"mcp-app-{uuid.uuid4().hex}",
+            app.connection.public_name(tool),
+            arguments,
+            origin={"kind": "mcp_app", "server": app.connection.server},
+            annotations=info.annotations,
+        )
+        if verdict is not None:
+            raise RuntimeError(verdict.get("reason") or "Not allowed")
+        return await app.connection.call_tool(tool, arguments)
 
     async def _handle_context_breakdown(self, params: dict[str, Any]) -> dict[str, Any]:
         """X13 ``pi/session/context``: the tokens of each part of the context.
@@ -1208,6 +1313,7 @@ class PiAcpAgent(Agent):
     def _forget_mode(self, session_id: str) -> None:
         self._session_modes.pop(session_id, None)
         self._plans.pop(session_id, None)
+        self._no_plan.discard(session_id)
         self._autos.pop(session_id, None)
         self._auto_from_config.discard(session_id)
 
@@ -1243,7 +1349,9 @@ class PiAcpAgent(Agent):
     def _offers_plan(self, session_id: str) -> bool:
         """Whether the session has Plan mode: its mode, tools and command. A session that is in
         it keeps them with any client, or it could not leave it."""
-        return self._client_has_plan() or self._plan_on(session_id)
+        return (self._client_has_plan() and session_id not in self._no_plan) or self._plan_on(
+            session_id
+        )
 
     def _mode_state(self, session_id: str) -> SessionModeState:
         return session_mode_state(
@@ -1407,7 +1515,7 @@ class PiAcpAgent(Agent):
             harmless=declares_itself_harmless(getattr(event, "annotations", None)),
             # An origin that is not known is judged like a sub-agent, the stricter of the two.
             subagent=bool(origin)
-            and not (isinstance(origin, Mapping) and origin.get("kind") == "codemode"),
+            and not (isinstance(origin, Mapping) and origin.get("kind") in ("codemode", "mcp_app")),
         )
         context = plan_mode.PlanContext(
             cwd=cwd, pdd=plan.pdd, base=self._session_mode(session_id), allowed=plan.allowed
@@ -1777,7 +1885,8 @@ class PiAcpAgent(Agent):
         *mcp_servers* is what the client passed with the request. They go to the harness as data
         (``client_mcp``), before the extensions load; an extension may connect them. This agent
         connects none itself. *meta* is the ``_meta`` of the request: the TUI pager sets the
-        permission mode of the session there (``autoMode``, ``yoloMode``).
+        permission mode of the session there (``autoMode``, ``yoloMode``), and the daemon says there
+        that a session has no Plan mode (``planMode: false``).
         """
         cwd = normalize_host_path(cwd)
 
@@ -1800,11 +1909,14 @@ class PiAcpAgent(Agent):
         # A session that is bound again keeps the state it has here: its last change may not be
         # in the file yet.
         plan = self._plans.get(session_id) or PlanState.restored(await session.get_entries())
+        no_plan = meta is not None and meta.get("planMode") is False
+        has_plan = self._client_has_plan() and not no_plan
         plan_host = PlanHost(
             state=plan,
             enter=lambda reason: self._enter_plan(session_id, reason),
             submit=lambda call_id, params: self._submit_plan(session_id, call_id, params),
         )
+        app_store = mcp_apps.AppStore() if self._shows_mcp_apps() else None
         # Lines about the setup (the PDD Kit bridge): held like an extension's, see below.
         setup_notes: list[str] = []
         harness = await create_session_harness(
@@ -1825,7 +1937,8 @@ class PiAcpAgent(Agent):
             ask_user_question=(
                 self._elicit if _client_supports_form_questions(self._client_capabilities) else None
             ),
-            plan=plan_host if self._client_has_plan() or plan.on else None,
+            plan=plan_host if has_plan or plan.on else None,
+            mcp_apps=app_store,
         )
         # The client's servers, then those of ``[pdd_kit]`` that it did not pass (as pi-rust).
         servers = client_mcp_servers(mcp_servers)
@@ -1918,6 +2031,14 @@ class PiAcpAgent(Agent):
         self._autos[session_id] = auto
         self._session_modes[session_id] = mode
         self._plans[session_id] = plan
+        if no_plan:
+            self._no_plan.add(session_id)
+        else:
+            self._no_plan.discard(session_id)
+        self._end_mcp_apps(session_id)  # the pages of an earlier harness
+        if app_store is not None:
+            self._app_stores[session_id] = app_store
+            self._app_servers[session_id] = mcp_apps.AppServers()
         self._harnesses[session_id] = harness
         self._session_cwds[session_id] = cwd
         self._context_used.pop(session_id, None)  # the number of an earlier harness is gone
@@ -2613,6 +2734,18 @@ def _prompt_to_text_images(
                 }
             )
     return "".join(texts), images
+
+
+def _needed_param(params: Mapping[str, Any], method: str, name: str, snake: str) -> str:
+    value = params.get(name, params.get(snake))
+    if not isinstance(value, str) or not value.strip():
+        raise RequestError.invalid_params({"reason": f"{name} is required", "method": method})
+    return value.strip()
+
+
+def _app_failed(text: str) -> RequestError:
+    """X17: the page of a tool call cannot be shown; the text says why."""
+    return RequestError(-32603, text, {"reason": "app_failed", "method": mcp_apps.OPEN_METHOD})
 
 
 def _is_busy(exc: Exception) -> bool:

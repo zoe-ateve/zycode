@@ -204,6 +204,8 @@ DEFAULT_AUTO_BASH_MAX_OUTPUT_MB = 64
 # The model step (``[auto] timeout_seconds``): the seconds that one question to the model may
 # take. A model that does not answer in this time is an ASK.
 DEFAULT_AUTO_MODEL_TIMEOUT_SECONDS = 8.0
+# The same for a model that thinks before it answers, when ``timeout_seconds`` is not set.
+DEFAULT_AUTO_THINKING_TIMEOUT_SECONDS = 30.0
 MAX_AUTO_MODEL_TIMEOUT_SECONDS = 120.0
 
 
@@ -216,7 +218,9 @@ class AutoConfig:
     ``"rules"``: with ``"model"`` a ``bash`` command that the rules cannot prove is judged by a
     model; with ``"rules"`` no model is called and such a command asks. ``model`` is the ``id`` of
     the ``[model]`` or ``[[models]]`` entry that judges (empty: the model of the session) and
-    ``timeout_seconds`` is the time that it has to answer. ``extra_roots`` are folders that count
+    ``timeout_seconds`` is the time that it has to answer. ``thinking_timeout_seconds`` is that
+    time for a model that thinks before it answers; it is no key of the file: a
+    ``timeout_seconds`` in the file sets both. ``extra_roots`` are folders that count
     like the project folder; ``protected`` are globs that always ask, on top of the built-in
     list. A folder that is not absolute is kept as it is, so that Auto can see it is wrong and
     ask about every call. ``notes`` are values of ``agent.toml`` that were read and not used
@@ -228,6 +232,7 @@ class AutoConfig:
     classifier: AutoClassifier = "model"
     model: str = ""
     timeout_seconds: float = DEFAULT_AUTO_MODEL_TIMEOUT_SECONDS
+    thinking_timeout_seconds: float = DEFAULT_AUTO_THINKING_TIMEOUT_SECONDS
     extra_roots: tuple[str, ...] = ()
     protected: tuple[str, ...] = ()
     bash_timeout_seconds: float = DEFAULT_AUTO_BASH_TIMEOUT_SECONDS
@@ -492,6 +497,8 @@ class CliConfig:
     task: TaskToolConfig = field(default_factory=TaskToolConfig)
     # ``[post_edit_checks]``: commands that run after ``edit`` and ``write`` (rule U1; off).
     post_edit_checks: PostEditChecksConfig = field(default_factory=PostEditChecksConfig)
+    # ``[mcp_apps] enabled``: show the pages of MCP tools (``pi_agent_cli.mcp_apps``; off).
+    mcp_apps: bool = False
     # ``[pdd_kit]``: the PDD Kit environment bridge (``pi_agent_cli.pdd_kit``; off).
     pdd_kit: PddKitConfig = field(default_factory=PddKitConfig)
     computer_use: ComputerUseConfig = field(default_factory=ComputerUseConfig)
@@ -939,6 +946,9 @@ def _from_toml(data: dict[str, Any]) -> CliConfig:
     task = _task_tool_config(data.get("task"))
     if task.notes:
         auto = replace(auto, notes=(*auto.notes, *task.notes))
+    mcp_apps, mcp_apps_notes = _mcp_apps_enabled(data.get("mcp_apps"))
+    if mcp_apps_notes:
+        auto = replace(auto, notes=(*auto.notes, *mcp_apps_notes))
     post_edit_checks = _post_edit_checks_config(data.get("post_edit_checks"))
     if post_edit_checks.notes:
         auto = replace(auto, notes=(*auto.notes, *post_edit_checks.notes))
@@ -988,6 +998,7 @@ def _from_toml(data: dict[str, Any]) -> CliConfig:
         btw=btw,
         advisor=advisor,
         swarm=swarm,
+        mcp_apps=mcp_apps,
         task=task,
         post_edit_checks=post_edit_checks,
         pdd_kit=pdd_kit,
@@ -1077,6 +1088,7 @@ def _auto_config(value: object) -> AutoConfig:
             )
 
     model_timeout = DEFAULT_AUTO_MODEL_TIMEOUT_SECONDS
+    thinking_timeout = DEFAULT_AUTO_THINKING_TIMEOUT_SECONDS
     raw_model_timeout = value.get("timeout_seconds")
     if raw_model_timeout is not None:
         if (
@@ -1084,7 +1096,7 @@ def _auto_config(value: object) -> AutoConfig:
             and not isinstance(raw_model_timeout, bool)
             and 0 < raw_model_timeout <= MAX_AUTO_MODEL_TIMEOUT_SECONDS
         ):
-            model_timeout = float(raw_model_timeout)
+            model_timeout = thinking_timeout = float(raw_model_timeout)
         else:
             notes.append(
                 "timeout_seconds in [auto] must be a number above 0 and not above "
@@ -1149,6 +1161,7 @@ def _auto_config(value: object) -> AutoConfig:
         classifier=classifier,
         model=judge,
         timeout_seconds=model_timeout,
+        thinking_timeout_seconds=thinking_timeout,
         extra_roots=tuple(extra_roots),
         protected=tuple(protected),
         bash_timeout_seconds=timeout,
@@ -1320,6 +1333,25 @@ def _btw_config(value: object) -> BtwConfig:
         timeout_seconds=timeout_seconds,
         notes=tuple(notes),
     )
+
+
+def _mcp_apps_enabled(value: object) -> tuple[bool, tuple[str, ...]]:
+    """``enabled`` of the ``[mcp_apps]`` table (off by default), and what is wrong with it.
+    ``pi-rust`` reads the same table."""
+    if value is None:
+        return False, ()
+    if not isinstance(value, dict):
+        return False, ("mcp_apps in agent.toml is not a table, and it is ignored.",)
+    notes = [
+        f'The key "{key}" in [mcp_apps] is not known, and it is ignored.'
+        for key in value
+        if key != "enabled"
+    ]
+    enabled = value.get("enabled", False)
+    if not isinstance(enabled, bool):
+        notes.append("enabled in [mcp_apps] must be true or false. MCP Apps are off.")
+        enabled = False
+    return enabled, tuple(notes)
 
 
 _SWARM_KEYS = frozenset({"enabled", "workers", "rounds", "timeout_seconds"})

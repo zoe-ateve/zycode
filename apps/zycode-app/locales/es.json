@@ -12,6 +12,11 @@
       "title": "Chat con el agente",
       "subtitle": "Conversación y chat paralelo"
     },
+    "swarm": {
+      "label": "Tablero Swarm",
+      "title": "Tablero Swarm",
+      "subtitle": "Tablero en vivo de tareas multiagente, workers y verificador"
+    },
     "diff": {
       "label": "Revisión Diff",
       "title": "Revisión Diff",
@@ -83,11 +88,13 @@
     },
     "session": {
       "agentChat": "Chat con el agente",
+      "swarmBoard": "Tablero Swarm",
       "toggleBtw": "Alternar chat paralelo /btw",
       "cancelTurn": "Cancelar turno activo",
       "permissionMode": "Modo de permisos",
       "alwaysApproveTrustRequired": "always-approve (requiere confianza)",
-      "thinkingLevel": "Nivel de razonamiento"
+      "thinkingLevel": "Nivel de razonamiento",
+      "toggleSwarmPanel": "Alternar panel de Swarm en vivo"
     },
     "workspace": {
       "diffReviewer": "Revisión Diff",
@@ -140,7 +147,9 @@
     "setupModelBtn": "Configurar modelo",
     "commandsBtn": "Comandos",
     "openCommandPalette": "Abrir paleta de comandos",
-    "toggleSidebar": "Alternar barra lateral"
+    "toggleSidebar": "Alternar barra lateral",
+    "collapseSidebar": "Contraer barra lateral",
+    "expandSidebar": "Expandir barra lateral"
   },
   "statusbar": {
     "daemonStatusA11y": "Estado de conexión del demonio",
@@ -161,7 +170,10 @@
     "ctxLabel": "Ctx %{pct}%",
     "approvalsA11y": "Aprobaciones de herramientas pendientes",
     "approvalsPending": "⚠ Aprobaciones: %{count}",
-    "approvalsZero": "Aprobaciones: 0"
+    "approvalsZero": "Aprobaciones: 0",
+    "swarmA11y": "Abrir el tablero Swarm en curso",
+    "swarmRunning": "Swarm %{done}/%{total}",
+    "swarmRunningCount": "Swarms: %{count}"
   },
   "palette": {
     "title": "Paleta de comandos",
@@ -181,6 +193,7 @@
     },
     "items": {
       "navChat": "Ir al chat con el agente",
+      "navSwarm": "Ir al tablero Swarm",
       "navDiff": "Ir a revisión Diff",
       "navApprovals": "Ir a aprobaciones HITL (%{count})",
       "navSettings": "Ir a ajustes y configuración",
@@ -202,7 +215,8 @@
       "langFr": "Idioma: Français",
       "langEs": "Idioma: Español",
       "daemonRefresh": "Actualizar estado del demonio",
-      "switchSession": "Cambiar a la sesión %{id} (%{status})"
+      "switchSession": "Cambiar a la sesión %{id} (%{status})",
+      "toggleSwarmPanel": "Alternar panel lateral de Swarm en vivo"
     }
   },
   "sidebar": {
@@ -251,6 +265,7 @@
       "trust": "Confiar",
       "revokeTrustA11y": "Revocar confianza de %{name}",
       "grantTrustA11y": "Confiar en %{name}",
+      "newSessionA11y": "Nueva sesión en %{name}",
       "worktreesCount": "Worktrees (%{count})",
       "worktreeToggleA11y": "Mostrar/ocultar formulario de worktree",
       "wtBranchA11y": "Nombre de rama del nuevo worktree",
@@ -280,7 +295,7 @@
     "defaultHeading": "Chat con el agente",
     "sessionHeading": "Sesión %{id}",
     "cancelled": "Cancelado",
-    "statusLine": "status=%{status} | seq=%{seq} | engine=%{engine} | mode=%{mode}",
+    "statusLine": "status=%{status} | engine=%{engine} | mode=%{mode}",
     "statusDisconnected": "Conéctate a zycode-daemon o inicia una nueva sesión.",
     "contextBtnA11y": "Mostrar el contexto por partes",
     "contextMeter": "Contexto %{used}/%{size} (%{pct}%)",
@@ -375,6 +390,50 @@
       "otherA11y": "Tu respuesta a: %{question}",
       "send": "Enviar respuesta",
       "skip": "Omitir"
+    },
+    "mcpApp": {
+      "from": "Vista interactiva de %{server}",
+      "open": "Abrir vista",
+      "close": "Cerrar vista",
+      "opening": "Abriendo la vista…",
+      "inBrowser": "La vista está abierta en tu navegador.",
+      "gone": "Esta vista ya no se puede abrir. El texto del resultado sigue aquí.",
+      "failed": "No se pudo abrir la vista: %{error}",
+      "linkQuestion": "La vista de %{server} quiere abrir esta dirección en tu navegador:",
+      "linkOpen": "Abrir"
+    },
+    "openSwarmBoard": "Abrir tablero",
+    "openSwarmSide": "Panel",
+    "swarmPanel": {
+      "title": "Swarm en vivo",
+      "toggleA11y": "Alternar panel lateral de Swarm en vivo",
+      "fullBoard": "Tablero completo",
+      "closeA11y": "Cerrar panel lateral de Swarm",
+      "emptyTitle": "No hay ningún swarm activo.",
+      "emptyBody": "Inicia una tarea /swarm aquí o desde el chat para seguir a los workers paralelos junto a esta conversación.",
+      "otherSessionHint": "Mostrando swarm de la sesión: %{session}",
+      "tabTasks": "Tareas (%{count})",
+      "tabFeed": "Actividad (%{count})",
+      "tabTranscript": "Registro"
+    },
+    "anchors": {
+      "toggleA11y": "Esquema de la conversación",
+      "railA11y": "Anclas de la conversación",
+      "title": "Esquema",
+      "count": "(%{count})",
+      "jumpTop": "Ir al inicio",
+      "jumpLatest": "Ir al final",
+      "filterAll": "Todo",
+      "filterUser": "Consultas",
+      "filterKey": "Clave",
+      "empty": "No hay anclas coincidentes.",
+      "attachmentFallback": "Imagen adjunta",
+      "kindSwarm": "Enjambre",
+      "kindError": "Error",
+      "kindDiff": "Diff",
+      "kindCode": "Código",
+      "kindTools": "%{count} herramientas",
+      "kindNotice": "Aviso"
     }
   },
   "context": {
@@ -662,7 +721,8 @@
       "envVarPlaceholder": "ENV_VAR_NAME (ej.: OPENAI_API_KEY)",
       "secretValue": "Valor secreto",
       "secretValuePlaceholder": "Valor secreto (nunca se muestra)",
-      "saveSecret": "Guardar secreto"
+      "saveSecret": "Guardar secreto",
+      "confirmDeleteSecret": "¿Eliminar este secreto?"
     },
     "mcp": {
       "title": "Servidores MCP (%{count})",
@@ -688,6 +748,7 @@
     "cu": {
       "title": "Control del equipo (cua-driver)",
       "description": "Automatización de escritorio en segundo plano mediante cua-driver (pi-computer-use-py). Se guarda solo en agent.toml y viene desactivada por defecto. En modo ask, las herramientas de observación envían capturas al proveedor sin avisar; JSONL y ACP las sustituyen por marcadores.",
+      "pythonOnly": "Solo el motor Python tiene control del equipo, y esta aplicación usa el motor Rust. Para usarlo, define engine = \"python\" en [agent] de agent.toml y abre una sesión nueva.",
       "binary": "cua-driver: %{path}",
       "notFound": "no encontrado en PATH",
       "enabled": "Activado (requiere reiniciar sesiones para aplicar)",
@@ -759,6 +820,25 @@
       "forceDrain": "Forzar vaciado",
       "trayHide": "Cerrar ventana: Ocultar en bandeja",
       "trayQuit": "Cerrar ventana: Salir y detener demonio"
+    },
+    "remote": {
+      "title": "Acceso remoto",
+      "description": "Un dispositivo vinculado puede leer y dirigir todas las sesiones de este ordenador. No se ha hecho ninguna auditoría de seguridad independiente.",
+      "on": "Activado. Los dispositivos se conectan a %{address}. El demonio sigue en marcha cuando cierras la aplicación.",
+      "problem": "No está escuchando: %{reason}",
+      "off": "Desactivado. Para activarlo, añade estas líneas a agent.toml, detén el demonio y vuelve a conectar. Usa una dirección de tu propia red, por ejemplo la dirección de Tailscale de este ordenador.",
+      "pair": "Vincular un dispositivo",
+      "copy": "Copiar enlace",
+      "linkHint": "Solo un dispositivo puede usar este enlace, hasta las %{time}. Trátalo como una contraseña.",
+      "paired": "%{name} está vinculado.",
+      "revoked": "%{name} ya no tiene acceso.",
+      "expired": "El enlace de vinculación caducó. Ningún dispositivo lo usó.",
+      "none": "No hay dispositivos vinculados.",
+      "connected": "Conectado ahora",
+      "lastSeen": "Última conexión: %{time}",
+      "neverSeen": "Aún no se ha conectado",
+      "revoke": "Revocar",
+      "revokeConfirm": "Pulsa otra vez para revocar"
     },
     "home": {
       "title": "Inicio de configuración",
@@ -903,7 +983,185 @@
     "mode": {
       "ask": "preguntar",
       "auto": "auto",
+      "plan": "planificar",
       "always-approve": "aprobar siempre"
     }
+  },
+  "swarm": {
+    "empty": {
+      "title": "Aún no hay ejecuciones Swarm.",
+      "body": "Inicia un Swarm para dividir una tarea en varias partes entre workers paralelos en un tablero compartido, seguido de una verificación independiente.",
+      "costNote": "Un Swarm usa más tokens y más tiempo que un solo agente (en una prueba, ~2x costo y ~3x tiempo). Usa /swarm off en el chat para volver al modo simple."
+    },
+    "launcher": {
+      "title": "Iniciar un Swarm (/swarm)",
+      "placeholder": "Describe una tarea con varias partes...",
+      "inputA11y": "Descripción de la tarea Swarm",
+      "launchBtn": "Ejecutar Swarm",
+      "modeOnBtn": "Activar /swarm on",
+      "connectBtn": "Conectar demonio",
+      "busyHint": "La sesión activa está ocupada. Espera a que termine o crea una nueva sesión.",
+      "newSessionBtn": "Nueva sesión",
+      "modeOffBtn": "Desactivar modo enjambre (/swarm off)",
+      "costHint": "Consume más tokens y tiempo que un solo agente. Usa /swarm off para desactivarlo."
+    },
+    "toolbar": {
+      "newSwarm": "Nuevo Swarm",
+      "stop": "Detener",
+      "openChat": "Abrir chat"
+    },
+    "status": {
+      "running": "En curso",
+      "completed": "Completado",
+      "failed": "Fallido",
+      "cancelled": "Cancelado"
+    },
+    "taskStatus": {
+      "todo": "Pendiente",
+      "doing": "En curso",
+      "done": "Completado",
+      "failed": "Fallido",
+      "skipped": "Omitido"
+    },
+    "origin": {
+      "worker": "añadido",
+      "verifier": "corrección"
+    },
+    "verifier": {
+      "label": "Verificador",
+      "pending": "Pendiente",
+      "running": "Verificando",
+      "PASS": "PASS",
+      "FAIL": "FAIL",
+      "ERROR": "ERROR",
+      "UNCLEAR": "UNCLEAR",
+      "NONE": "Ninguno",
+      "rounds": "%{count} verificación(es)",
+      "instructions": "Instrucciones de verificación",
+      "answer": "Última respuesta del verificador",
+      "droppedFindings": "Hallazgos que no cupieron en el tablero",
+      "emptyAnswer": "Aún no hay informe del verificador."
+    },
+    "overview": {
+      "workersMeta": "%{active}/%{total} workers activos",
+      "tokensMeta": "%{tokens} tok",
+      "doneCount": "%{done}/%{total} completado(s)",
+      "doingCount": "%{count} en curso",
+      "todoCount": "%{count} pendiente(s)",
+      "failedCount": "%{count} fallido(s)",
+      "skippedCount": "%{count} omitido(s)",
+      "moreTasks": "+%{count} más",
+      "cancelledNotice": "Este Swarm fue cancelado; los workers activos fueron detenidos."
+    },
+    "workers": {
+      "heading": "WORKERS Y VERIFICADOR",
+      "working": "trabajando",
+      "idle": "inactivo",
+      "done": "hecho",
+      "failed": "fallido",
+      "stats": "✓%{done} ✗%{failed}"
+    },
+    "columns": {
+      "todo": "Pendiente",
+      "doing": "En curso",
+      "done": "Completado",
+      "issues": "Fallidos / Omitidos",
+      "empty": "Sin tareas"
+    },
+    "card": {
+      "after": "después de: %{deps}"
+    },
+    "inspector": {
+      "prompt": "Prompt de la tarea",
+      "dependsOn": "Depende de:",
+      "liveAction": "Última acción",
+      "summary": "Resumen / error",
+      "result": "Resultado del worker",
+      "noDetails": "Aún no hay detalles adicionales para esta tarea.",
+      "taskHeading": "INSPECTOR DE TAREA",
+      "workerHeading": "INSPECTOR DE WORKER",
+      "verifierHeading": "INSPECTOR DE VERIFICADOR",
+      "unblocks": "Desbloquea:",
+      "inspectActiveTask": "Ver tarea activa (%{id})",
+      "assignedTasks": "Tareas asignadas (%{count})",
+      "workerActivity": "Registro (%{count})"
+    },
+    "tabs": {
+      "activity": "Actividad (%{count})",
+      "notes": "Notas (%{count})",
+      "verifier": "Verificador (%{state})",
+      "output": "Salida sin procesar",
+      "feed": "Hilo del tablero (%{count})"
+    },
+    "activity": {
+      "all": "Todo",
+      "empty": "No hay actividad para este filtro."
+    },
+    "notes": {
+      "empty": "Aún no hay notas compartidas."
+    },
+    "dep": {
+      "upstreamBadge": "depende",
+      "downstreamBadge": "bloquea",
+      "chainHint": "Cadena de dependencias de %{id}: %{up} previas · %{down} posteriores"
+    },
+    "filters": {
+      "all": "Todas (%{count})",
+      "extra": "Añadidas / Fix (%{count})"
+    },
+    "feed": {
+      "all": "Todo",
+      "milestones": "Hitos",
+      "notes": "Notas",
+      "empty": "Ninguna entrada del hilo coincide con este filtro.",
+      "kind": {
+        "plan": "Plan",
+        "note": "Nota",
+        "start": "Iniciado",
+        "add": "Añadida",
+        "done": "Completada",
+        "failed": "Fallida",
+        "verifier": "Verificador",
+        "tool": "Herramienta",
+        "other": "Evento"
+      }
+    },
+    "approval": {
+      "badge": "%{count} aprobación",
+      "unknownOrigin": "Origen desconocido"
+    },
+    "transcript": {
+      "heading": "TRANSCRIPCIÓN EN VIVO",
+      "empty": "Aún no se han capturado eventos en vivo.",
+      "thinking": "Razonamiento",
+      "showOutput": "Mostrar",
+      "hideOutput": "Ocultar",
+      "trimmed": "Se recortaron %{count} eventos en vivo anteriores para respetar el límite de memoria.",
+      "status": {
+        "started": "Iniciado",
+        "done": "Completado",
+        "failed": "Fallido",
+        "note": "Nota",
+        "task_added": "Tarea agregada",
+        "verifier_start": "Verificador iniciado",
+        "verifier_done": "Verificador finalizado"
+      }
+    }
+  },
+  "inputMenu": {
+    "ariaLabel": "Acciones de edición de texto",
+    "undo": "Deshacer",
+    "redo": "Rehacer",
+    "cut": "Cortar",
+    "copy": "Copiar",
+    "paste": "Pegar",
+    "selectAll": "Seleccionar todo",
+    "clear": "Limpiar"
+  },
+  "textViewMenu": {
+    "ariaLabel": "Acciones del contenido",
+    "copy": "Copiar",
+    "copyAll": "Copiar todo",
+    "copyMarkdown": "Copiar Markdown"
   }
 }

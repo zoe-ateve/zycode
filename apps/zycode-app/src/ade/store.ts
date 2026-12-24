@@ -1,7 +1,17 @@
 // Reactive ADE store backed by ext/zycode-nshm (crates/zycode-client + crates/zycode-protocol).
 // Keeps UI state synchronized with zycode-daemon using RM-1 gap:true snapshots and rAF coalescing.
 
-import { batch, Clipboard, platform, setColorScheme, signal, Storage } from "nsh";
+import {
+  batch,
+  Clipboard,
+  computed,
+  openUrl,
+  platform,
+  setColorScheme,
+  signal,
+  Storage,
+  WebView,
+} from "nsh";
 import { AlertDialog } from "nsh/base";
 import { ZycodeEnv, ZycodeNativeClient } from "zycode-nshm";
 import {
@@ -12,6 +22,8 @@ import {
   parseContextBreakdown,
 } from "./contextBreakdown";
 import { normalizePathForPlatform } from "./historyGroups";
+import { createMcpApps, type OpenedMcpApp } from "./mcpApps";
+import { createRemoteAccess } from "./remoteAccess";
 import {
   applyLocalePref,
   isLocalePref,
@@ -19,6 +31,7 @@ import {
   type LocalePref,
   t,
 } from "./i18n";
+import { collectSwarmRuns, type SwarmRunView } from "./swarmModel";
 import type {
   AdeTab,
   AgentConfigDocument,
@@ -46,11 +59,13 @@ import type {
   McpServerConfig,
   NativeEventMessage,
   NativeGapMessage,
+  PairStartResponse,
   PendingApproval,
   PendingQuestion,
   PersistedSessionSummary,
   PromptAttachment,
   QuestionRespondResponse,
+  RemoteDevicesResponse,
   ResolvedApprovalLog,
   SecretStatusEntry,
   SessionMeta,
@@ -60,6 +75,7 @@ import type {
   SkillsConfigSummary,
   SkillsListResponse,
   SteerResponse,
+  SubagentEvent,
   WorkspaceCreatePrResponse,
   WorkspaceRecord,
   WorktreeInfo,
@@ -109,12 +125,32 @@ export interface ContextCardState {
 
 export function createAdeStore() {
   const native = new ZycodeNativeClient();
+  const mcpApps = createMcpApps({
+    open: async (r) => {
+      const raw = await native.openMcpApp(r.sessionId, r.toolCallId, r.theme, r.locale, r.browser);
+      return JSON.parse(raw) as OpenedMcpApp;
+    },
+    close: async (sessionId, appId) => {
+      await native.closeMcpApp(sessionId, appId);
+    },
+    webViewAvailable: () => WebView.available(),
+    openUrl: async (url) => {
+      await openUrl(url);
+    },
+  });
 
   const activeTab = signal<AdeTab>("chat");
   const commandPaletteOpen = signal(false);
   const commandPaletteComposing = signal(false);
   const activeMenu = signal<string | null>(null);
   const btwComposing = signal(false);
+  const SIDEBAR_COLLAPSED_KEY = "zycode.sidebarCollapsed";
+  const SIDEBAR_WIDTH_KEY = "zycode.sidebarWidth";
+  const DEFAULT_SIDEBAR_WIDTH = 260;
+  const MIN_SIDEBAR_WIDTH = 200;
+  const MAX_SIDEBAR_WIDTH = 420;
+  const sidebarCollapsed = signal(false);
+  const sidebarWidth = signal(DEFAULT_SIDEBAR_WIDTH);
   const connected = signal(false);
   const connecting = signal(false);
   const connectionError = signal<string | null>(null);
@@ -173,6 +209,9 @@ export function createAdeStore() {
   const btwBusy = signal(false);
   /** The detailed usage card (`/context`) of a session, or a line when there is none. */
   const contextCard = signal<ContextCardState | null>(null);
+  const selectedSwarmRunId = signal<string | null>(null);
+  const chatSwarmPanelOpen = signal(false);
+  const swarmSideWidth = signal(420);
   const lastSteerStatus = signal<string | null>(null);
   const sessionError = signal<string | null>(null);
   const handoffMessage = signal<string | null>(null);
@@ -218,6 +257,77 @@ export function createAdeStore() {
     }, 250);
   };
 
+  const committedTranscripts = new Map<string, Map<string, SubagentEvent[]>>();
+
+  const syncAndHydrateSnapshot = (
+    sessionId: string,
+    snap: SessionStateSnapshot,
+    omitted: boolean,
+  ): SessionStateSnapshot => {
+    if (!omitted) {
+      const nextMap = new Map<string, SubagentEvent[]>();
+      for (const msg of snap.committed_messages) {
+        for (const tc of msg.tool_calls ?? []) {
+          if (tc.subagent_events && tc.subagent_events.length > 0) {
+            nextMap.set(tc.tool_call_id, tc.subagent_events);
+          }
+        }
+      }
+      if (nextMap.size === 0) {
+        committedTranscripts.delete(sessionId);
+      } else {
+        committedTranscripts.set(sessionId, nextMap);
+      }
+      return snap;
+    }
+
+    const cached = committedTranscripts.get(sessionId);
+    if (!cached || cached.size === 0) return snap;
+
+    let anyMsgChanged = false;
+    const hydratedMessages = snap.committed_messages.map((msg) => {
+      if (!msg.tool_calls || msg.tool_calls.length === 0) return msg;
+      let anyTcChanged = false;
+      const hydratedTcs = msg.tool_calls.map((tc) => {
+        if (tc.subagent_events && tc.subagent_events.length > 0) return tc;
+        const saved = cached.get(tc.tool_call_id);
+        if (!saved || saved.length === 0) return tc;
+        anyTcChanged = true;
+        return { ...tc, subagent_events: saved };
+      });
+      if (!anyTcChanged) return msg;
+      anyMsgChanged = true;
+      return { ...msg, tool_calls: hydratedTcs };
+    });
+    return anyMsgChanged ? { ...snap, committed_messages: hydratedMessages } : snap;
+  };
+
+  const sameCommittedMessages = (a: CommittedMessage[], b: CommittedMessage[]): boolean => {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    if (a.length === 0) return true;
+    const lastA = a[a.length - 1];
+    const lastB = b[b.length - 1];
+    return (
+      lastA.id === lastB.id &&
+      lastA.text === lastB.text &&
+      (lastA.thinking ?? "") === (lastB.thinking ?? "") &&
+      (lastA.tool_calls?.length ?? 0) === (lastB.tool_calls?.length ?? 0) &&
+      a[0].id === b[0].id
+    );
+  };
+
+  const sameSessionMetaSummary = (a: SessionMeta, b: SessionMeta): boolean =>
+    a.session_id === b.session_id &&
+    a.status === b.status &&
+    a.permission_mode === b.permission_mode &&
+    a.thinking_level === b.thinking_level &&
+    a.model === b.model &&
+    a.cwd === b.cwd &&
+    a.workspace_root === b.workspace_root &&
+    a.worktree_path === b.worktree_path &&
+    a.last_stop_reason === b.last_stop_reason;
+
   const flushSnapshots = () => {
     flushScheduled = false;
     if (pendingSnapshots.size === 0) return;
@@ -227,16 +337,26 @@ export function createAdeStore() {
       snapshots.update((prev) => {
         const next = { ...prev };
         for (const [sid, snap] of entries) {
-          next[sid] = snap;
+          const prior = prev[sid];
+          next[sid] =
+            prior && sameCommittedMessages(prior.committed_messages, snap.committed_messages)
+              ? { ...snap, committed_messages: prior.committed_messages }
+              : snap;
         }
         return next;
       });
-      sessions.update((prev) =>
-        prev.map((meta) => {
+      sessions.update((prev) => {
+        let changed = false;
+        const next = prev.map((meta) => {
           const updated = entries.find(([sid]) => sid === meta.session_id)?.[1];
-          return updated ? updated.session_meta : meta;
-        }),
-      );
+          if (!updated || sameSessionMetaSummary(meta, updated.session_meta)) {
+            return meta;
+          }
+          changed = true;
+          return updated.session_meta;
+        });
+        return changed ? next : prev;
+      });
     });
   };
 
@@ -330,6 +450,8 @@ export function createAdeStore() {
       ev.type === "context_usage_updated" ||
       ev.type === "turn_usage" ||
       ev.type === "tool_start" ||
+      ev.type === "tool_blocks" ||
+      ev.type === "tool_mcp_app" ||
       ev.type === "tool_end" ||
       ev.type === "steer_queued" ||
       ev.type === "steer_announced" ||
@@ -353,7 +475,12 @@ export function createAdeStore() {
       scheduleTrustedGitRefresh();
     }
 
-    scheduleSnapshot(msg.session_id, msg.snapshot, immediate);
+    const hydrated = syncAndHydrateSnapshot(
+      msg.session_id,
+      msg.snapshot,
+      Boolean(msg.committed_transcripts_omitted),
+    );
+    scheduleSnapshot(msg.session_id, hydrated, immediate);
   });
 
   const refreshEnvInfo = (overridePath?: string) => {
@@ -441,7 +568,8 @@ export function createAdeStore() {
       );
       const parsed = JSON.parse(raw) as AttachPayload;
       if (parsed.snapshot) {
-        scheduleSnapshot(sessionId, parsed.snapshot, true);
+        const synced = syncAndHydrateSnapshot(sessionId, parsed.snapshot, false);
+        scheduleSnapshot(sessionId, synced, true);
       }
       await refreshQuestions(sessionId);
     } catch (err) {
@@ -503,6 +631,13 @@ export function createAdeStore() {
       pushLog(`status error: ${errorMessage(err)}`);
     }
   };
+
+  const remoteAccess = createRemoteAccess({
+    devices: async () => JSON.parse(await native.remoteDevices()) as RemoteDevicesResponse,
+    pairStart: async () => JSON.parse(await native.remotePairStart()) as PairStartResponse,
+    revoke: (id) => native.remoteRevoke(id),
+    epoch: () => daemonEpoch(),
+  });
 
   const refreshWorkspaces = async () => {
     if (!connected()) return;
@@ -609,12 +744,17 @@ export function createAdeStore() {
       const hs = JSON.parse(raw) as HandshakeResponse;
       batch(() => {
         connected.set(true);
+        // The pages of MCP tools belong to the daemon that the app was connected to.
+        if (hs.daemon_epoch !== prevEpoch) mcpApps.forget();
         daemonEpoch.set(hs.daemon_epoch);
         daemonEngine.set(hs.engine_default);
         connecting.set(false);
         protocolMismatch.set(null);
       });
       pushLog(`connected daemon epoch=${hs.daemon_epoch} engine=${hs.engine_default}`);
+      if (hs.rust_missing) {
+        pushLog("this daemon has no pi-rust program: new sessions run on the Python engine");
+      }
       refreshEnvInfo(chosenHome);
       await Promise.all([
         refreshDaemonStatus(),
@@ -688,11 +828,13 @@ export function createAdeStore() {
 
   const disconnectDaemon = () => {
     clearGitRefreshTimer();
+    committedTranscripts.clear();
     native.disconnect();
     batch(() => {
       connected.set(false);
       daemonEpoch.set("");
       daemonEngine.set("");
+      mcpApps.forget();
       daemonStatus.set(null);
       lastSteerStatus.set(null);
     });
@@ -972,6 +1114,34 @@ export function createAdeStore() {
     }
   };
 
+  const findRegisteredWorkspaceForPath = (path: string): WorkspaceRecord | null => {
+    const target = normalizePathForCompare(path);
+    if (!target) return null;
+    let best: WorkspaceRecord | null = null;
+    let bestLen = -1;
+    for (const ws of workspaces()) {
+      const normWs = normalizePathForCompare(ws.path);
+      if (!normWs) continue;
+      if (target === normWs || target.startsWith(`${normWs}/`)) {
+        if (normWs.length > bestLen) {
+          best = ws;
+          bestLen = normWs.length;
+        }
+      }
+    }
+    return best;
+  };
+
+  const syncActiveWorkspaceForPath = (path?: string | null) => {
+    if (!path) return;
+    const matched = findRegisteredWorkspaceForPath(path);
+    if (!matched) return;
+    if (normalizePathForCompare(activeWorkspacePath()) !== normalizePathForCompare(matched.path)) {
+      activeWorkspacePath.set(matched.path);
+      void Promise.all([refreshGitState(matched.path), refreshSkills(matched.path)]);
+    }
+  };
+
   const createSession = async (
     cwdOverride?: string,
     permissionMode: string | null = null,
@@ -987,11 +1157,16 @@ export function createAdeStore() {
     lastSteerStatus.set(null);
     sessionError.set(null);
     creatingSession.set(true);
-    const cwd = cwdOverride ?? (activeWorkspacePath() || ZycodeEnv.currentDir());
+    const activeWsPath = activeWorkspacePath();
+    const cwd = cwdOverride ?? (activeWsPath || ZycodeEnv.currentDir());
+    const matchedWs = findRegisteredWorkspaceForPath(cwd);
+    const workspaceRoot =
+      options?.workspaceRoot ??
+      (!cwdOverride && activeWsPath ? activeWsPath : (matchedWs?.path ?? undefined));
     if (
       permissionMode === null &&
       configSummary()?.permission === "always-approve" &&
-      !workspaceTrustedAt(cwd)
+      !workspaceTrustedAt(workspaceRoot || cwd)
     ) {
       permissionMode = "ask";
       pushLog(
@@ -1001,14 +1176,14 @@ export function createAdeStore() {
     const task = (async () => {
       try {
         const raw =
-          options?.workspaceRoot || options?.worktreePath
+          workspaceRoot || options?.worktreePath
             ? await native.createSessionExt(
                 cwd,
                 null,
                 mockMode() ? "mock" : null,
                 permissionMode,
-                options.workspaceRoot ?? null,
-                options.worktreePath ?? null,
+                workspaceRoot ?? null,
+                options?.worktreePath ?? null,
               )
             : await native.createSession(
                 cwd,
@@ -1017,6 +1192,9 @@ export function createAdeStore() {
                 permissionMode,
               );
         const created = JSON.parse(raw) as CreateSessionResponse;
+        if (workspaceRoot) {
+          syncActiveWorkspaceForPath(workspaceRoot);
+        }
         await refreshSessions();
         activeSessionId.set(created.session_id);
         await reattachSession(created.session_id);
@@ -1037,6 +1215,13 @@ export function createAdeStore() {
     return task;
   };
 
+  const createSessionInWorkspace = async (workspacePath: string) => {
+    await selectWorkspace(workspacePath);
+    return createSession(workspacePath, null, {
+      workspaceRoot: workspacePath,
+    });
+  };
+
   const createSessionInWorktree = async (worktreePath: string) => {
     const root = activeWorkspacePath();
     return createSession(worktreePath, null, {
@@ -1049,6 +1234,8 @@ export function createAdeStore() {
     if (!connected() || !sessionId) return false;
     try {
       const ok = await native.closeSession(sessionId);
+      committedTranscripts.delete(sessionId);
+      mcpApps.forget(sessionId);
       await Promise.all([refreshSessions(), refreshDaemonStatus(), refreshSessionHistory()]);
       lastSteerStatus.set(null);
       batch(() => {
@@ -1091,6 +1278,7 @@ export function createAdeStore() {
     if (confirm.action !== "delete") return false;
     try {
       const ok = await native.deleteSession(sessionId);
+      committedTranscripts.delete(sessionId);
       lastSteerStatus.set(null);
       await Promise.all([refreshSessions(), refreshSessionHistory(), refreshDaemonStatus()]);
       batch(() => {
@@ -1129,6 +1317,7 @@ export function createAdeStore() {
     try {
       const raw = await native.loadSession(item.session_id, item.cwd, null);
       const loaded = JSON.parse(raw) as LoadSessionResponse;
+      syncActiveWorkspaceForPath(item.cwd);
       await refreshSessions();
       activeSessionId.set(loaded.session_id);
       await reattachSession(loaded.session_id);
@@ -1152,7 +1341,12 @@ export function createAdeStore() {
   const selectSession = async (sessionId: string) => {
     lastSteerStatus.set(null);
     activeSessionId.set(sessionId);
+    const meta =
+      sessions().find((s) => s.session_id === sessionId) ?? snapshots()[sessionId]?.session_meta;
+    syncActiveWorkspaceForPath(meta?.workspace_root || meta?.cwd);
     await reattachSession(sessionId);
+    const attachedMeta = snapshots()[sessionId]?.session_meta;
+    syncActiveWorkspaceForPath(attachedMeta?.workspace_root || attachedMeta?.cwd);
   };
 
   const loadEarlierHistory = async (limit = 100) => {
@@ -1272,6 +1466,7 @@ export function createAdeStore() {
         { role: "assistant", content: t.answer },
       ]);
 
+    chatSwarmPanelOpen.set(false);
     btwOpen.set(true);
     btwBusy.set(true);
     btwTurns.update((prev) => [
@@ -1394,15 +1589,35 @@ export function createAdeStore() {
     })();
   };
 
-  const cancelActiveTurn = async () => {
-    const sid = activeSessionId();
-    if (!sid || !connected()) return;
+  const cancelTurnForSession = async (sessionId: string) => {
+    if (!sessionId || !connected()) return;
     try {
-      await native.cancel(sid);
-      pushLog(`cancelled turn for ${sid}`);
+      await native.cancel(sessionId);
+      pushLog(`cancelled turn for ${sessionId}`);
     } catch (err) {
       pushLog(`cancel error: ${errorMessage(err)}`);
     }
+  };
+
+  const cancelActiveTurn = async () => {
+    await cancelTurnForSession(activeSessionId());
+  };
+
+  const runSwarmJob = async (job: string): Promise<boolean> => {
+    const trimmed = job.trim();
+    if (!trimmed || !connected()) return false;
+    const active = activeSnapshot();
+    if (active?.session_meta.status === "busy") return false;
+    await sendPromptOrSteer(`/swarm ${trimmed}`);
+    return true;
+  };
+
+  const sendSwarmMode = async (on: boolean): Promise<boolean> => {
+    if (!connected()) return false;
+    const active = activeSnapshot();
+    if (active?.session_meta.status === "busy") return false;
+    await sendPromptOrSteer(on ? "/swarm on" : "/swarm off");
+    return true;
   };
 
   const respondApproval = async (
@@ -1611,7 +1826,11 @@ export function createAdeStore() {
   };
 
   const activeSessionWorkspaceTrusted = (): boolean =>
-    workspaceTrustedAt(activeSnapshot()?.session_meta.cwd || activeWorkspacePath());
+    workspaceTrustedAt(
+      activeSnapshot()?.session_meta.workspace_root ||
+        activeSnapshot()?.session_meta.cwd ||
+        activeWorkspacePath(),
+    );
 
   const activeWorkspace = (): WorkspaceRecord | null => {
     const target = normalizePathForCompare(activeWorkspacePath());
@@ -1633,6 +1852,51 @@ export function createAdeStore() {
   const pendingApprovalCountForSession = (sessionId: string): number =>
     snapshots()[sessionId]?.pending_approvals.length ?? 0;
 
+  const allSwarmRuns = computed<SwarmRunView[]>(() =>
+    collectSwarmRuns(
+      snapshots(),
+      olderMessages(),
+      sessions(),
+      historySessions(),
+      activeSessionId(),
+    ),
+  );
+
+  const runningSwarmRuns = computed<SwarmRunView[]>(() =>
+    allSwarmRuns().filter((r) => r.status === "running"),
+  );
+
+  const activeSessionSwarmRuns = computed<SwarmRunView[]>(() => {
+    const sid = activeSessionId();
+    return sid ? allSwarmRuns().filter((r) => r.sessionId === sid) : [];
+  });
+
+  const openSwarmBoard = (sessionId?: string, toolCallId?: string) => {
+    setupWizardOpen.set(false);
+    if (sessionId && toolCallId) {
+      selectedSwarmRunId.set(`${sessionId}:${toolCallId}`);
+    }
+    activeTab.set("swarm");
+  };
+
+  const openChatSwarmPanel = (sessionId?: string, toolCallId?: string) => {
+    setupWizardOpen.set(false);
+    if (sessionId && toolCallId) {
+      selectedSwarmRunId.set(`${sessionId}:${toolCallId}`);
+    }
+    btwOpen.set(false);
+    chatSwarmPanelOpen.set(true);
+    activeTab.set("chat");
+  };
+
+  const toggleChatSwarmPanel = () => {
+    const next = !chatSwarmPanelOpen();
+    if (next) {
+      btwOpen.set(false);
+    }
+    chatSwarmPanelOpen.set(next);
+  };
+
   const migrateLegacyHome = async (force = false) => {
     setupError.set(null);
     setupMessage.set(null);
@@ -1644,6 +1908,7 @@ export function createAdeStore() {
           connected.set(false);
           daemonEpoch.set("");
           daemonEngine.set("");
+          mcpApps.forget();
           daemonStatus.set(null);
         });
       }
@@ -1887,6 +2152,7 @@ export function createAdeStore() {
         connected.set(false);
         daemonEpoch.set("");
         daemonEngine.set("");
+        mcpApps.forget();
         daemonStatus.set(null);
         lastSteerStatus.set(null);
       });
@@ -1909,6 +2175,7 @@ export function createAdeStore() {
         connected.set(false);
         daemonEpoch.set("");
         daemonEngine.set("");
+        mcpApps.forget();
         daemonStatus.set(null);
         lastSteerStatus.set(null);
       });
@@ -1956,6 +2223,50 @@ export function createAdeStore() {
     })
     .catch(() => {});
 
+  const setSidebarCollapsed = (collapsed: boolean) => {
+    sidebarCollapsed.set(collapsed);
+    void Storage.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? "true" : "false").catch(() => {});
+  };
+
+  const toggleSidebar = () => {
+    setSidebarCollapsed(!sidebarCollapsed());
+  };
+
+  let sidebarWidthTimer: ReturnType<typeof setTimeout> | null = null;
+  const setSidebarWidth = (width: number) => {
+    const clamped = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(width)));
+    sidebarWidth.set(clamped);
+    if (sidebarWidthTimer !== null) {
+      clearTimeout(sidebarWidthTimer);
+    }
+    sidebarWidthTimer = setTimeout(() => {
+      sidebarWidthTimer = null;
+      void Storage.setItem(SIDEBAR_WIDTH_KEY, String(clamped)).catch(() => {});
+    }, 200);
+  };
+
+  void Storage.getItem(SIDEBAR_COLLAPSED_KEY)
+    .then((saved) => {
+      if (saved === "true") {
+        sidebarCollapsed.set(true);
+      } else if (saved === "false") {
+        sidebarCollapsed.set(false);
+      }
+    })
+    .catch(() => {});
+
+  void Storage.getItem(SIDEBAR_WIDTH_KEY)
+    .then((saved) => {
+      if (!saved) return;
+      const parsed = Number(saved);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        sidebarWidth.set(
+          Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(parsed))),
+        );
+      }
+    })
+    .catch(() => {});
+
   refreshEnvInfo();
 
   return {
@@ -1964,6 +2275,11 @@ export function createAdeStore() {
     commandPaletteComposing,
     activeMenu,
     btwComposing,
+    sidebarCollapsed,
+    sidebarWidth,
+    setSidebarCollapsed,
+    toggleSidebar,
+    setSidebarWidth,
     connected,
     connecting,
     connectionError,
@@ -2015,6 +2331,15 @@ export function createAdeStore() {
     contextCard,
     showContext,
     closeContextCard,
+    selectedSwarmRunId,
+    chatSwarmPanelOpen,
+    swarmSideWidth,
+    allSwarmRuns,
+    runningSwarmRuns,
+    activeSessionSwarmRuns,
+    openSwarmBoard,
+    openChatSwarmPanel,
+    toggleChatSwarmPanel,
     lastSteerStatus,
     sessionError,
     handoffMessage,
@@ -2026,6 +2351,7 @@ export function createAdeStore() {
     setupError,
     computerUseMessage,
     computerUseError,
+    mcpApps,
     minimizeToTray,
     colorSchemePref,
     setAppearance,
@@ -2045,6 +2371,7 @@ export function createAdeStore() {
     disconnectDaemon,
     refreshDaemonStatus,
     drainAndRestartDaemon,
+    remoteAccess,
     shutdownDaemonForAppExit,
     stopDaemonForUpdate,
     shutdownDaemonSync,
@@ -2071,6 +2398,7 @@ export function createAdeStore() {
     removeWorktree,
     listWorkspaceFiles,
     createSession,
+    createSessionInWorkspace,
     createSessionInWorktree,
     closeSession,
     deleteSession,
@@ -2080,7 +2408,10 @@ export function createAdeStore() {
     loadEarlierHistory,
     compactActiveSession,
     sendPromptOrSteer,
+    cancelTurnForSession,
     cancelActiveTurn,
+    runSwarmJob,
+    sendSwarmMode,
     askBtw,
     cancelBtw,
     respondApproval,

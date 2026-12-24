@@ -100,7 +100,11 @@ jobs:
     needs: plan
     # The Release workflow tests on these platforms in its own jobs (desktop app, zypi builds).
     if: needs.plan.outputs.tag == '' && !inputs.build_only
-    runs-on: ${{ matrix.os }}
+    # The repository variable MAC_ARM64_RUNNER is the switch for a self-hosted macOS arm64 runner.
+    # It holds the label of that runner. Without the variable, each job runs on a GitHub runner.
+    # Only a pull request from a branch of this repository uses the variable: a pull request from
+    # a fork, a run by hand and a call from the Release workflow always use a GitHub runner.
+    runs-on: ${{ (matrix.os == 'macos-15' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.MAC_ARM64_RUNNER) || matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -117,7 +121,7 @@ jobs:
       - name: Install packages (dev)
         shell: bash
         run: pip install -e ".[dev]" -e "./packages/pi-agent-harness" -e "./packages/pi-agent-cli" -e "./packages/pi-web-access" -e "./packages/pi-goal-x" -e "./packages/pi-dynamic-workflows" -e "./packages/pi-mcp" -e "./packages/pi-codemode" -e "./packages/pi-computer-use" -e "./packages/pi-chat-gateway[feishu,slack,wecom]"
-      - name: Tests of the sandbox, the terminal login, the providers, the session lock, the chat gateway
+      - name: Tests of the sandbox, the terminal login, the providers, the session lock, the service, the chat gateway
         shell: bash
         run: >-
           python -m pytest -v -p no:cacheprovider
@@ -128,12 +132,14 @@ jobs:
           packages/pi-agent-harness/tests/test_session_single_writer.py
           packages/pi-agent-harness/tests/test_harness_head_lines.py
           packages/pi-agent-cli/tests/test_acp_single_writer.py
+          packages/pi-agent-cli/tests/test_daemon_cli_and_compact.py
           packages/pi-chat-gateway/tests
 
   build:
     name: Build and test (${{ matrix.target }})
     needs: plan
-    runs-on: ${{ matrix.os }}
+    # The same switch as in the job `platform-tests` (see the comment there).
+    runs-on: ${{ (matrix.os == 'macos-15' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.MAC_ARM64_RUNNER) || matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false

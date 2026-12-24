@@ -48,9 +48,17 @@ pub struct HandshakeResponse {
     pub protocol_version: String,
     pub compatible: bool,
     pub engine_default: String,
+    /// Whether the daemon found a `pi-rust` program, so that a session can ask for
+    /// `engine = "rust"`. A daemon of 1.10.0 or older does not say it (false).
+    #[serde(default)]
+    pub rust_available: bool,
     /// The scope the daemon gave this connection (`local` or `remote`).
     #[serde(default = "default_client_scope")]
     pub client_scope: String,
+    /// `[daemon] remote_always_approve`: the daemon lets a remote client choose
+    /// `always-approve`. A client on another computer does not offer the mode without it.
+    #[serde(default)]
+    pub remote_always_approve: bool,
 }
 
 fn default_client_scope() -> String {
@@ -99,6 +107,10 @@ pub struct DaemonStatusResponse {
     pub pending_approvals: usize,
     pub attached_clients: usize,
     pub session_count: usize,
+    /// The configuration opens a port for paired devices. A local client that ends must not stop
+    /// this daemon, also when it is the only one: a device could not reach it any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_access: bool,
 }
 
 /// `zycode/session/create` request.

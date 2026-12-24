@@ -4,6 +4,7 @@ pub mod ahp;
 pub mod engine;
 pub mod keychain;
 pub mod lifecycle;
+pub mod remote;
 pub mod session_bus;
 pub mod transport;
 pub mod workspace;
@@ -22,14 +23,15 @@ use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use zycode_protocol::{
     BtwResponse, CreateSessionRequest, CreateSessionResponse, DaemonDiscovery, HandoffOpenRequest,
-    HistoryPageResponse, PROTOCOL_VERSION, PromptAttachment, RpcError, SESSION_CHANGE_ADDED,
-    SESSION_CHANGE_REMOVED, SessionMeta, SessionStatus, SessionsChangedNotification, SteerResponse,
-    UNTRUSTED_PROJECT_REASON, error_codes, resolve_home,
+    HistoryPageResponse, NO_SUCH_FOLDER_REASON, PROTOCOL_VERSION, PromptAttachment, RpcError,
+    SESSION_CHANGE_ADDED, SESSION_CHANGE_REMOVED, SessionMeta, SessionStatus,
+    SessionsChangedNotification, SteerResponse, UNTRUSTED_PROJECT_REASON, error_codes,
+    resolve_home,
 };
 
 use crate::engine::{
-    Engine, EngineError, MockWorker, PreparedPythonChild, PythonAcpWorker, PythonWorkerConfig,
-    SessionWorker, validate_initial_permission_mode,
+    Engine, EngineError, MockWorker, OpenOptions, PreparedPythonChild, PythonAcpWorker,
+    PythonWorkerConfig, SessionWorker, validate_initial_permission_mode,
 };
 #[cfg(unix)]
 use crate::lifecycle::restrict_socket_permissions;
@@ -65,15 +67,20 @@ pub struct DaemonConfig {
     pub ring_config: RingConfig,
     /// Use in-process [`MockWorker`] instead of spawning ACP workers.
     pub use_mock_engine: bool,
-    /// The engine of a session whose request names none (`--engine`). The warm standby
-    /// worker is one of this engine.
+    /// The engine of a session whose request names none (`--engine`).
     pub default_engine: Engine,
+    /// The engine of the warm standby worker (`--standby`; `None`: the default engine). The
+    /// desktop app asks for its own engine by name in each request, so it sets this one too.
+    pub standby_engine: Option<Engine>,
     /// Command used to spawn `pi-python` ACP workers when `use_mock_engine == false`.
     pub python_worker: PythonWorkerConfig,
     /// Command used to spawn `pi-rust` ACP workers when `use_mock_engine == false`.
     pub rust_worker: PythonWorkerConfig,
     /// Agent Host Protocol endpoint (`None`: off). See [`ahp`].
     pub ahp: Option<ahp::AhpConfig>,
+    /// The port for paired devices. `None`: what `[daemon.remote]` of `<home>/agent.toml` says,
+    /// and without that section the daemon opens none. See [`remote`].
+    pub remote: Option<remote::RemoteConfig>,
     /// The version the daemon reports in `daemon.json` and the handshake (`None`: this build's).
     /// For tests of a client that replaces an older daemon; the program has no flag for it.
     pub reported_version: Option<String>,
@@ -88,9 +95,11 @@ impl Default for DaemonConfig {
             ring_config: RingConfig::default(),
             use_mock_engine: false,
             default_engine: Engine::default(),
+            standby_engine: None,
             python_worker: PythonWorkerConfig::discover(),
             rust_worker: PythonWorkerConfig::discover_rust(),
             ahp: None,
+            remote: None,
             reported_version: None,
         }
     }
@@ -113,10 +122,14 @@ pub struct DaemonState {
     ring_config: RingConfig,
     use_mock_engine: bool,
     default_engine: Engine,
+    standby_engine: Engine,
+    rust_available: bool,
     python_worker: PythonWorkerConfig,
     rust_worker: PythonWorkerConfig,
     sessions: Mutex<HashMap<String, ManagedSession>>,
     standby: Mutex<Option<JoinHandle<Result<PreparedPythonChild, EngineError>>>>,
+    /// The paired devices, their connections and the open pairing link.
+    remote: Arc<remote::RemoteAccess>,
     /// Ids of sessions as they are created or loaded (the AHP host follows them).
     session_added_tx: broadcast::Sender<String>,
     /// Sessions that open in or leave the daemon, for every `zycode/*` connection
@@ -133,6 +146,11 @@ impl DaemonState {
         } else {
             self.default_engine.as_str()
         }
+    }
+
+    /// Whether a `pi-rust` program was found when the daemon started.
+    pub fn rust_available(&self) -> bool {
+        self.rust_available
     }
 
     fn worker_config(&self, engine: Engine) -> &PythonWorkerConfig {
@@ -167,7 +185,7 @@ impl DaemonState {
         Ok((name.to_owned(), (!self.use_mock_engine).then_some(engine)))
     }
 
-    /// Pre-warm one ACP worker process of the default engine in the background.
+    /// Pre-warm one ACP worker process of the standby engine in the background.
     pub async fn ensure_warm_standby(&self) {
         if self.use_mock_engine || self.is_shutting_down() {
             return;
@@ -176,7 +194,7 @@ impl DaemonState {
         if guard.is_some() || self.is_shutting_down() {
             return;
         }
-        let cfg = self.worker_config(self.default_engine).clone();
+        let cfg = self.worker_config(self.standby_engine).clone();
         let home = self.home.clone();
         *guard = Some(tokio::spawn(async move {
             PreparedPythonChild::spawn_standby(&cfg, &home).await
@@ -189,7 +207,7 @@ impl DaemonState {
         &self,
         engine: Engine,
     ) -> Result<PreparedPythonChild, EngineError> {
-        if engine != self.default_engine {
+        if engine != self.standby_engine {
             return PreparedPythonChild::spawn_and_initialize(
                 self.worker_config(engine),
                 &self.home,
@@ -321,6 +339,22 @@ impl DaemonState {
         zycode_protocol::read_daemon_remote_always_approve(&self.home)
     }
 
+    /// Run `work` on the paired devices. It reads and writes files, so it runs on a thread for
+    /// such work.
+    pub(crate) async fn with_remote<T, E>(
+        &self,
+        work: impl FnOnce(&remote::RemoteAccess) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        let remote = Arc::clone(&self.remote);
+        tokio::task::spawn_blocking(move || work(&remote))
+            .await
+            .expect("the work on the paired devices does not panic")
+    }
+
     async fn check_permission_mode_allowed(
         &self,
         mode: Option<&str>,
@@ -343,6 +377,16 @@ impl DaemonState {
         &self,
         req: CreateSessionRequest,
     ) -> Result<CreateSessionResponse, RpcError> {
+        self.create_session_for(req, false).await
+    }
+
+    /// `remote`: a remote client (the chat gateway) opens the session, so it has no Plan mode:
+    /// other people than the owner can write in the chat that would approve a plan.
+    pub async fn create_session_for(
+        &self,
+        req: CreateSessionRequest,
+        remote: bool,
+    ) -> Result<CreateSessionResponse, RpcError> {
         let session_id = req
             .session_id
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
@@ -357,6 +401,15 @@ impl DaemonState {
         }
 
         let (engine_choice, engine) = self.resolve_engine(req.engine.as_deref())?;
+        // The agent would start all the same, and then every tool call would fail. (The mock
+        // uses no folder.)
+        if engine.is_some() && !Path::new(&req.cwd).is_dir() {
+            return Err(RpcError::with_reason(
+                error_codes::INVALID_PARAMS,
+                NO_SUCH_FOLDER_REASON,
+                format!("the daemon's computer has no folder {}", req.cwd),
+            ));
+        }
         let canonical_cwd = dunce::canonicalize(Path::new(&req.cwd))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| req.cwd.clone());
@@ -398,7 +451,10 @@ impl DaemonState {
                 session_id.clone(),
                 Arc::clone(&bus),
                 requested_permission_mode.as_deref(),
-                false,
+                OpenOptions {
+                    load_existing: false,
+                    no_plan: remote,
+                },
             )
             .await;
             // The standby was taken: make the next one also when the session failed.
@@ -456,6 +512,15 @@ impl DaemonState {
     pub async fn load_session(
         &self,
         req: zycode_protocol::LoadSessionRequest,
+    ) -> Result<zycode_protocol::LoadSessionResponse, RpcError> {
+        self.load_session_for(req, false).await
+    }
+
+    /// `remote`: as in [`Self::create_session_for`]. A chat that is in Plan mode keeps it.
+    pub async fn load_session_for(
+        &self,
+        req: zycode_protocol::LoadSessionRequest,
+        remote: bool,
     ) -> Result<zycode_protocol::LoadSessionResponse, RpcError> {
         let session_id = req.session_id.trim().to_owned();
         if session_id.is_empty() {
@@ -566,7 +631,10 @@ impl DaemonState {
                     session_id.clone(),
                     Arc::clone(&bus),
                     requested_permission_mode.as_deref(),
-                    true,
+                    OpenOptions {
+                        load_existing: true,
+                        no_plan: remote,
+                    },
                 )
                 .await;
                 // The standby was taken: make the next one also when the load failed.
@@ -733,6 +801,56 @@ impl DaemonState {
         })
     }
 
+    /// Open the page of a tool call of an MCP server (`X17`). `data.reason` of an error:
+    /// `app_gone` (the engine no longer has the call: the session was opened again, or many
+    /// calls came after it), `app_failed` (the server gave no page), or none.
+    pub async fn open_mcp_app(
+        &self,
+        req: &zycode_protocol::McpAppOpenRequest,
+    ) -> Result<zycode_protocol::McpAppOpenResponse, RpcError> {
+        let worker = self.clone_worker(&req.session_id).await?;
+        let with_reason = |code: i32, message: String, reason: &str| {
+            let mut error = RpcError::new(code, message);
+            error.data = Some(serde_json::json!({ "reason": reason }));
+            error
+        };
+        let opened = worker.open_mcp_app(req).await.map_err(|e| match e {
+            EngineError::Rpc { code, message } if code == error_codes::METHOD_NOT_FOUND => {
+                RpcError::new(
+                    error_codes::METHOD_NOT_FOUND,
+                    format!("this agent has no pages of MCP tools: {message}"),
+                )
+            }
+            EngineError::Rpc { code, .. } if code == error_codes::INVALID_PARAMS => with_reason(
+                error_codes::INVALID_PARAMS,
+                "the page of this tool call can no longer be opened".to_owned(),
+                "app_gone",
+            ),
+            EngineError::Rpc { message, .. } => {
+                with_reason(error_codes::ENGINE_ERROR, message, "app_failed")
+            }
+            e => RpcError::new(error_codes::ENGINE_ERROR, e.to_string()),
+        })?;
+        // The client shows this address: it must be a page of the engine on this computer.
+        if !opened.url.starts_with("http://127.0.0.1:") {
+            return Err(with_reason(
+                error_codes::ENGINE_ERROR,
+                "the agent gave an address that is not on this computer".to_owned(),
+                "app_failed",
+            ));
+        }
+        Ok(opened)
+    }
+
+    /// Close a page of [`Self::open_mcp_app`]. `false`: it was not open.
+    pub async fn close_mcp_app(&self, session_id: &str, app_id: &str) -> Result<bool, RpcError> {
+        let worker = self.clone_worker(session_id).await?;
+        worker
+            .close_mcp_app(app_id)
+            .await
+            .map_err(|e| RpcError::new(error_codes::ENGINE_ERROR, e.to_string()))
+    }
+
     pub async fn history_page(
         &self,
         session_id: &str,
@@ -755,11 +873,27 @@ impl DaemonState {
         session_id: &str,
         mode: String,
     ) -> Result<String, RpcError> {
+        self.change_permission_mode(session_id, mode, false).await
+    }
+
+    /// `keep_plan`: a session in Plan mode stays in it, and `mode` is the permission mode under
+    /// it. Returns the mode that the session is in now.
+    pub async fn change_permission_mode(
+        &self,
+        session_id: &str,
+        mode: String,
+        keep_plan: bool,
+    ) -> Result<String, RpcError> {
         let (bus, worker) = self.clone_session(session_id).await?;
         let cwd = bus.snapshot().await.session_meta.cwd;
         self.check_permission_mode_allowed(Some(&mode), &cwd)
             .await?;
-        worker.set_permission_mode(mode).await.map_err(|e| match e {
+        let changed = if keep_plan {
+            worker.set_base_permission_mode(mode).await
+        } else {
+            worker.set_permission_mode(mode).await
+        };
+        changed.map_err(|e| match e {
             crate::engine::EngineError::Rpc { code, message } => RpcError::new(code, message),
             other => RpcError::new(error_codes::ENGINE_ERROR, other.to_string()),
         })
@@ -977,6 +1111,15 @@ impl DaemonServer {
             None => None,
         };
 
+        let remote_config = match config.remote {
+            Some(remote) => Ok(Some(remote)),
+            None => zycode_protocol::read_daemon_remote_listen(&home)
+                .map(|listen| listen.map(remote::RemoteConfig::new)),
+        };
+        if let Err(why) = &remote_config {
+            tracing::error!(why, "remote access stays off");
+        }
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let state = Arc::new(DaemonState {
             home: home.clone(),
@@ -991,10 +1134,13 @@ impl DaemonServer {
             ring_config: config.ring_config,
             use_mock_engine: config.use_mock_engine,
             default_engine: config.default_engine,
+            standby_engine: config.standby_engine.unwrap_or(config.default_engine),
+            rust_available: config.rust_worker.program_exists(),
             python_worker: config.python_worker,
             rust_worker: config.rust_worker,
             sessions: Mutex::new(HashMap::new()),
             standby: Mutex::new(None),
+            remote: Arc::new(remote::RemoteAccess::new(home.clone(), remote_config)),
             session_added_tx: broadcast::channel(256).0,
             sessions_changed_tx: broadcast::channel(256).0,
             shutdown_tx,
@@ -1096,8 +1242,15 @@ impl DaemonServer {
             ahp_port = Some(port);
         }
 
+        // A daemon that ends cannot be reached: with remote access on, it does not end by itself.
+        let mut idle_timeout = config.idle_timeout;
+        if let Some(listener) = remote::RemoteListener::open(Arc::clone(&state)).await {
+            idle_timeout = None;
+            tasks.push(tokio::spawn(listener.run()));
+        }
+
         // RM-2 decoupled idle exit task: never exits while active turns, pending approvals, or attached clients exist.
-        if let Some(idle_timeout) = config.idle_timeout {
+        if let Some(idle_timeout) = idle_timeout {
             let idle_state = Arc::clone(&state);
             tasks.push(tokio::spawn(async move {
                 let check_every =

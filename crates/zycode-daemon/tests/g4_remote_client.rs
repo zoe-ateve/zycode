@@ -8,7 +8,8 @@
 //!    unless `[daemon] remote_always_approve = true` in the daemon's `agent.toml` (the user,
 //!    2026-12-10).
 //! 3. A remote client cannot choose an `allow_always` option; it can allow once.
-//! 4. Methods outside the remote list are refused; a remote connection stays remote.
+//! 4. A remote client cannot turn on Plan mode, and a session that it opens has none.
+//! 5. Methods outside the remote list are refused; a remote connection stays remote.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -152,6 +153,16 @@ impl Daemon {
         let hs = rpc.handshake(&token, scope).await.expect("handshake");
         assert_eq!(hs["client_scope"], json!(scope.unwrap_or("local")));
         rpc
+    }
+
+    /// What a new remote connection hears about always-approve.
+    async fn offers_always_approve(&self) -> bool {
+        let mut rpc = Rpc::connect(&self.server.discovery().ipc_endpoint).await;
+        let token = self.state().token.clone();
+        let answer = rpc.handshake(&token, Some("remote")).await;
+        answer.expect("handshake")["remote_always_approve"]
+            .as_bool()
+            .expect("yes or no")
     }
 
     async fn session(&self, id: &str) -> String {
@@ -312,8 +323,11 @@ async fn g4_remote_client_cannot_turn_on_always_approve_unless_the_daemon_allows
     d.write_agent_toml("remote_always_approve = true\n[daemon]\nremote_always_approve = \"yes\"\n");
     assert_forbidden(remote.call("zycode/session/create", create.clone()).await);
 
+    assert!(!d.offers_always_approve().await);
+
     // The daemon's own switch opens it, with no restart.
     d.write_agent_toml("[daemon]\nremote_always_approve = true\n");
+    assert!(d.offers_always_approve().await);
     let created = remote
         .call("zycode/session/create", create)
         .await
@@ -335,6 +349,28 @@ async fn g4_remote_client_cannot_turn_on_always_approve_unless_the_daemon_allows
             )
             .await,
     );
+    d.server.shutdown().await;
+}
+
+/// Plan mode (`docs/specs/2026-12-23-plan-mode.md`): a remote client does not turn it on. The
+/// owner can, in a session that the chat uses too.
+#[tokio::test]
+async fn g4_remote_client_cannot_turn_on_plan_mode() {
+    let d = Daemon::start().await;
+    let mut local = d.client(None).await;
+    let mut remote = d.client(Some("remote")).await;
+    let sid = d.session("planning").await;
+    let set = "zycode/session/set_permission_mode";
+    let plan = json!({"session_id": sid, "mode": "plan"});
+    assert_forbidden(remote.call(set, plan.clone()).await);
+    let create = json!({"cwd": d.project, "engine": "mock", "permission_mode": "Plan"});
+    assert_forbidden(remote.call("zycode/session/create", create).await);
+
+    local.call(set, plan).await.expect("the owner may");
+    // The mode under Plan mode, and Plan mode stays.
+    let under = json!({"session_id": sid, "mode": "auto", "keep_plan": true});
+    let changed = local.call(set, under).await.expect("a change under it");
+    assert_eq!(changed["mode"], json!("plan"));
     d.server.shutdown().await;
 }
 
@@ -437,4 +473,35 @@ async fn g4_remote_client_methods_are_a_closed_list_and_the_scope_sticks() {
     narrowed.handshake(&token, Some("remote")).await.unwrap();
     assert_forbidden(narrowed.call("zycode/config/get", json!({})).await);
     d.server.shutdown().await;
+}
+
+/// The pages of MCP tools are served on this computer, and they call tools: a client on another
+/// computer can use neither.
+#[tokio::test]
+async fn g4_remote_client_cannot_open_the_page_of_an_mcp_tool() {
+    let d = Daemon::start().await;
+    let sid = d.session("mcp-app").await;
+    let mut remote = d.client(Some("remote")).await;
+    for (method, params) in [
+        (
+            "zycode/session/mcp_app_open",
+            json!({"session_id": sid, "tool_call_id": "c1"}),
+        ),
+        (
+            "zycode/session/mcp_app_close",
+            json!({"session_id": sid, "app_id": "a1"}),
+        ),
+    ] {
+        assert_forbidden(remote.call(method, params).await);
+    }
+    // A local client gets the answer of the engine: the mock has no such pages.
+    let mut local = d.client(None).await;
+    let error = local
+        .call(
+            "zycode/session/mcp_app_open",
+            json!({"session_id": sid, "tool_call_id": "c1"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], json!(-32601));
 }

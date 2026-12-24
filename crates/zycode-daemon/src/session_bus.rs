@@ -7,19 +7,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::{Mutex, broadcast, oneshot};
 use zycode_protocol::{
-    ApprovalKind, ApprovalOption, AttachResponse, CommittedMessage, DEFAULT_COMMITTED_WINDOW,
-    DEFAULT_RING_MAX_BYTES, DEFAULT_RING_MAX_EVENTS, EventEnvelope, HistoryPageResponse,
-    InFlightAssistant, MAX_RUNNING_TOOL_OUTPUT_BYTES, ModelChoice, PendingApproval,
-    PendingQuestion, PendingSteer, RunningTool, SessionEventKind, SessionMeta,
-    SessionStateSnapshot, SessionStatus, SlashCommand, ToolCallRecord, attach_needs_snapshot,
+    ApprovalKind, ApprovalOption, ApprovalOrigin, AttachResponse, CommittedMessage,
+    DEFAULT_COMMITTED_WINDOW, DEFAULT_RING_MAX_BYTES, DEFAULT_RING_MAX_EVENTS, EventEnvelope,
+    HistoryPageResponse, InFlightAssistant, MAX_RETAINED_MESSAGES, MAX_RUNNING_TOOL_OUTPUT_BYTES,
+    ModelChoice, PendingApproval, PendingQuestion, PendingSteer, RunningTool, SessionEventKind,
+    SessionMeta, SessionStateSnapshot, SessionStatus, SlashCommand, ToolCallRecord,
+    attach_needs_snapshot,
 };
 
 use crate::lifecycle::now_unix_ms;
 
 /// Capacity of the live `tokio::sync::broadcast` channel per session (2x the 2,048 ring budget).
 const LIVE_BROADCAST_CAPACITY: usize = 4096;
-/// Authoritative daemon retention cap for committed conversation turns per session.
-pub const MAX_RETAINED_MESSAGES: usize = 5000;
 const MAX_TOOL_RECORD_OUTPUT_BYTES: usize = 128 * 1024;
 const MAX_TOOL_PROGRESS_LINES: usize = 64;
 
@@ -71,6 +70,7 @@ impl SessionState {
         while self.committed_messages.len() > MAX_RETAINED_MESSAGES {
             self.committed_messages.pop_front();
         }
+        zycode_protocol::trim_committed_swarm_transcripts(self.committed_messages.iter_mut());
     }
 
     fn drain_finished_tool_calls(&mut self) -> Vec<ToolCallRecord> {
@@ -122,6 +122,8 @@ impl SessionState {
                 tool_name,
                 raw_input,
             } => {
+                // A client reads `null` as no arguments. Its state and this one must agree.
+                let raw_input = raw_input.as_ref().filter(|input| !input.is_null());
                 self.running_tools.insert(
                     tool_call_id.clone(),
                     RunningTool {
@@ -141,7 +143,7 @@ impl SessionState {
                         rec.tool_name = tool_name.clone();
                     }
                     if raw_input.is_some() {
-                        rec.raw_input = raw_input.clone();
+                        rec.raw_input = raw_input.cloned();
                     }
                     rec.status = "running".to_owned();
                 } else {
@@ -149,7 +151,7 @@ impl SessionState {
                         tool_call_id: tool_call_id.clone(),
                         title: name.clone(),
                         tool_name: tool_name.clone(),
-                        raw_input: raw_input.clone(),
+                        raw_input: raw_input.cloned(),
                         status: "running".to_owned(),
                         exit_code: None,
                         output: String::new(),
@@ -157,6 +159,10 @@ impl SessionState {
                         progress_lines: Vec::new(),
                         progress: None,
                         blocks: Vec::new(),
+                        mcp_app: None,
+                        subagent_events: Vec::new(),
+                        subagent_usage: Vec::new(),
+                        subagent_events_dropped: 0,
                         started_at_ms: timestamp_ms,
                         finished_at_ms: None,
                     });
@@ -202,6 +208,32 @@ impl SessionState {
                     .find(|t| t.tool_call_id == *tool_call_id)
                 {
                     rec.blocks = blocks.clone();
+                }
+            }
+            SessionEventKind::ToolMcpApp { tool_call_id, app } => {
+                if let Some(rec) = self
+                    .active_tool_calls
+                    .iter_mut()
+                    .find(|t| t.tool_call_id == *tool_call_id)
+                {
+                    rec.mcp_app = Some(app.clone());
+                }
+            }
+            SessionEventKind::SubagentEvents {
+                tool_call_id,
+                events,
+            } => {
+                if let Some(rec) = self
+                    .active_tool_calls
+                    .iter_mut()
+                    .find(|t| t.tool_call_id == *tool_call_id)
+                {
+                    zycode_protocol::apply_subagent_events(
+                        &mut rec.subagent_events,
+                        &mut rec.subagent_usage,
+                        &mut rec.subagent_events_dropped,
+                        events,
+                    );
                 }
             }
             SessionEventKind::ToolEnd {
@@ -432,6 +464,43 @@ impl SessionBus {
         self.publish_locked(&mut guard, env)
     }
 
+    /// Emits `ToolProgress` only when `force` is true or the card differs from what the active
+    /// tool call already holds, preventing duplicate card broadcasts during high-rate X16 streams.
+    pub async fn emit_tool_progress_if_changed(
+        &self,
+        tool_call_id: String,
+        progress: zycode_protocol::ToolProgress,
+        force: bool,
+    ) -> Option<EventEnvelope> {
+        let mut guard = self.state.lock().await;
+        if !force
+            && guard
+                .active_tool_calls
+                .iter()
+                .find(|t| t.tool_call_id == tool_call_id)
+                .and_then(|t| t.progress.as_ref())
+                == Some(&progress)
+        {
+            return None;
+        }
+        guard.latest_seq += 1;
+        let seq = guard.latest_seq;
+        let ts = now_unix_ms();
+        let event = SessionEventKind::ToolProgress {
+            tool_call_id,
+            progress: Some(progress),
+        };
+        guard.apply_projection(seq, ts, &event);
+        let env = EventEnvelope {
+            session_id: guard.meta.session_id.clone(),
+            daemon_epoch: guard.daemon_epoch.clone(),
+            seq,
+            timestamp_ms: ts,
+            event,
+        };
+        Some(self.publish_locked(&mut guard, env))
+    }
+
     /// Register a pending HITL tool approval in the authoritative `ApprovalBroker`.
     pub async fn request_approval(
         &self,
@@ -462,6 +531,27 @@ impl SessionBus {
         payload: serde_json::Value,
         options: Vec<ApprovalOption>,
     ) -> (EventEnvelope, oneshot::Receiver<String>) {
+        self.request_approval_with_origin(
+            request_id, kind, tool_name, summary, payload, options, None,
+        )
+        .await
+    }
+
+    /// Register a pending HITL approval with optional structured X16 [`ApprovalOrigin`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches existing request_approval_with_options signature plus optional X16 origin"
+    )]
+    pub async fn request_approval_with_origin(
+        &self,
+        request_id: String,
+        kind: ApprovalKind,
+        tool_name: String,
+        summary: String,
+        payload: serde_json::Value,
+        options: Vec<ApprovalOption>,
+        origin: Option<ApprovalOrigin>,
+    ) -> (EventEnvelope, oneshot::Receiver<String>) {
         let (waiter_tx, waiter_rx) = oneshot::channel();
         let mut guard = self.state.lock().await;
         guard.latest_seq += 1;
@@ -475,6 +565,7 @@ impl SessionBus {
             summary,
             payload,
             options,
+            origin,
             requested_at_ms: ts,
             seq,
         };
@@ -737,6 +828,11 @@ impl SessionBus {
     pub async fn ring_bounds(&self) -> (u64, u64, usize) {
         let guard = self.state.lock().await;
         (guard.oldest_seq(), guard.latest_seq, guard.ring.len())
+    }
+
+    /// The mode of the session: the permission mode, or `plan` while Plan mode is on.
+    pub async fn permission_mode(&self) -> String {
+        self.state.lock().await.meta.permission_mode.clone()
     }
 
     pub async fn set_permission_mode(&self, mode: String) {
@@ -1035,6 +1131,73 @@ mod tests {
         assert_eq!(
             end_snap.committed_messages[0].tool_calls[0].exit_code,
             Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_events_survive_tool_end_and_approval_origin_is_retained() {
+        let bus = SessionBus::new("ep-1".into(), dummy_meta("s3"), RingConfig::default());
+        bus.emit(SessionEventKind::ToolStart {
+            tool_call_id: "sw-1".into(),
+            name: "swarm goal".into(),
+            tool_name: Some("swarm".into()),
+            raw_input: Some(serde_json::json!({ "goal": "goal" })),
+        })
+        .await;
+        bus.emit(SessionEventKind::SubagentEvents {
+            tool_call_id: "sw-1".into(),
+            events: vec![zycode_protocol::SubagentEvent {
+                seq: 1,
+                end_seq: None,
+                actor: "w2".into(),
+                task_id: Some("t2".into()),
+                kind: zycode_protocol::SubagentEventKind::TextDelta {
+                    text: "checking tokens".into(),
+                },
+            }],
+        })
+        .await;
+        let origin = ApprovalOrigin {
+            kind: "subagent".into(),
+            actor: Some("w2".into()),
+            task_id: Some("t2".into()),
+            parent_tool_call_id: Some("sw-1".into()),
+        };
+        let (_env, _rx) = bus
+            .request_approval_with_origin(
+                "req-origin-1".into(),
+                ApprovalKind::ToolCall,
+                "bash".into(),
+                "pytest".into(),
+                serde_json::json!({}),
+                Vec::new(),
+                Some(origin.clone()),
+            )
+            .await;
+
+        let mid_snap = bus.snapshot().await;
+        assert_eq!(mid_snap.active_tool_calls[0].subagent_events.len(), 1);
+        assert_eq!(mid_snap.pending_approvals[0].origin, Some(origin));
+
+        bus.emit(SessionEventKind::ToolEnd {
+            tool_call_id: "sw-1".into(),
+            status: "completed".into(),
+            diffs: vec![],
+            exit_code: None,
+            output: Some("done".into()),
+        })
+        .await;
+        bus.emit(SessionEventKind::TurnFinished {
+            stop_reason: "end_turn".into(),
+        })
+        .await;
+
+        let end_snap = bus.snapshot().await;
+        assert_eq!(
+            end_snap.committed_messages[0].tool_calls[0]
+                .subagent_events
+                .len(),
+            1
         );
     }
 }

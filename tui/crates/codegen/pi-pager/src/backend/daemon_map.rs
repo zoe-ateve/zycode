@@ -220,7 +220,10 @@ impl Translator {
                 vec![self.queue_update(reason == "aborted", vec![steer_id.clone()])]
             }
             // The daemon is newer than `zypi`: there is nothing to show for this event or card.
-            SessionEventKind::Unknown | SessionEventKind::ToolProgress { progress: None, .. } => {
+            SessionEventKind::Unknown
+            | SessionEventKind::ToolProgress { progress: None, .. }
+            | SessionEventKind::SubagentEvents { .. }
+            | SessionEventKind::ToolMcpApp { .. } => {
                 Vec::new()
             }
             SessionEventKind::BtwDelta { btw_id, delta } => vec![Out::Ext(
@@ -353,6 +356,7 @@ fn mode_list(current: &str) -> Vec<Value> {
     let mut list = vec![
         json!({"id": "ask", "name": "Ask", "description": "Ask before every action that is not read-only."}),
         json!({"id": "auto", "name": "Auto", "description": "Run safe actions. Ask about the rest."}),
+        json!({"id": "plan", "name": "Plan", "description": "Plan first. Write code only after you approve the plan."}),
     ];
     if current == "always-approve" {
         list.push(json!({

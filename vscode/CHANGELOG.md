@@ -2,16 +2,30 @@
 
 ## Unreleased
 
+For the first release that bundles an agent after 1.10.0. The version in `package.json` changes in that release.
+
 ### New
 
-- **Plan mode**: the mode menu and `/mode` take `plan` when the agent lists it. In Plan mode the agent reads and plans, and it writes no code until you approve the plan. The card that asks for the approval shows the whole plan (Markdown source) and the names of its buttons ("Start implementing", "Keep planning"). The setting `zycode.permissionMode` does not end Plan mode of a chat that is open or opened again. **Tests:** `test/always-approve.test.ts`, `test/controller.test.ts`, `test/protocol.test.ts`. **Not verified:** on a screen; the Agents window has no Plan mode yet.
+- **Two engines in the package, and a setting that picks one (`zycode.engine`; owner's decision, 2026-12-24)**: `python` (default) runs `zycode-agent` as before, `rust` runs the Rust agent `pi-rust` (alpha: no `workflow`, `codemode`, computer use or Python extensions). Both use the same settings, keys and chats. A change of the setting asks to restart the agent. When the package has no `pi-rust`, the chat says so and does not start the other engine. **Run setup** always uses the Python agent.
+- **The pages of MCP tools in the chat (MCP Apps, off by default)**: with `[mcp_apps] enabled = true` in `agent.toml`, the card of a call has an **Open page** button when its MCP server has a page for the tool. The page shows in the card, in a frame that cannot reach the chat, and a link in it opens only after you agree. It works with both engines. Guide: [`docs/MCP-APPS.md`](https://github.com/zy1233/zycode/blob/main/docs/MCP-APPS.md).
+
+**Tests:** `test/mcp-app.test.ts`, `test/locate.test.ts`, `test/controller.test.ts`, `test/first-run.test.ts`, `test/packaging.test.ts`, `test/webview.test.ts`; the session part of `scripts/smoke-vsix.mjs` with a local build of `pi-rust`; the chat view with each real engine in WebKitGTK (Linux), with a page that tried to get out of its frame. **Not verified:** VS Code itself, a VSIX with both engines (the first agent release after 1.10.0 makes it possible), remote windows, macOS and Windows.
+
+## 1.30.0 (unreleased)
+
+Stable release. It follows 1.28.0 and bundles agent 1.10.0 and `zycode-daemon` 1.10.0 (1.28.0 had 1.9.0 of both). The workflow pins the agent of the release `v1.10.0` when it packages (`docs/RELEASING.md`, step 4). A user of 1.28.0 gets it as an update.
+
+### New
+
+- **Plan mode**: the mode menu and `/mode` take `plan` when the agent lists it. In Plan mode the agent reads and plans, and it writes no code until you approve the plan. The card that asks for the approval shows the whole plan (Markdown source) and the names of its buttons ("Start implementing", "Keep planning"). The setting `zycode.permissionMode` does not end Plan mode of a chat that is open or opened again. **Tests:** `test/always-approve.test.ts`, `test/controller.test.ts`, `test/protocol.test.ts`. **Not verified:** on a screen.
 - **Questions with options in the chat (`ask_user_question`)**: the extension announces ACP form questions (`clientCapabilities.elicitation.form`), so the agent can ask 1 to 4 questions with options. The chat view shows them as a card: a button for each option (one or more for a multiple choice), a field for your own answer, **Send answer** and **Skip**. Skip, a cancelled turn and a new chat answer `cancel`, and the agent goes on without an answer. The extension takes the request under both names (`elicitation/create` from the Python agent, `session/elicitation` from `pi-rust`). The Agents window shows the same question as its own input card (`chat/inputRequested`). **Tests:** `test/controller.test.ts` (both names, the answers, Skip, the capability), `test/protocol.test.ts`. **Not verified:** on a screen.
 
 ### Changed
 
+- **Bundles `zycode-agent` 1.10.0 and `zycode-daemon` 1.10.0** for `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, and `win32-x64` (was 1.9.0 of both). In the Agents window, the bundled daemon shows the progress of `task` and `swarm` on the call, and has Plan mode. If you also use `zypi attach` or the desktop app, update them too: a 1.9.0 client can lose a session of a 1.10.0 daemon. The full list of agent and daemon changes is in the [CHANGELOG of the repository](https://github.com/zy1233/zycode/blob/main/CHANGELOG.md).
 - **A long answer streams with less work (item C of the Intelligent UI research)**: before, each draw of a streaming answer (at most one every 80 ms) parsed the whole answer again and built all of its nodes again. Now the chat view keeps the blocks that can not change any more and builds only the last blocks again (`src/core/markdownStream.ts`). A block is kept when two more top-level blocks follow it and a blank line comes after it. Text with a link reference definition (`[x]: url`, also one in a quote or a list item) is parsed whole at each draw, as before. A text selection in a kept block now stays while the answer streams. Tests: `test/markdown-stream.test.ts` checks at each step that the kept blocks and the rebuilt blocks are equal to a whole parse (13 samples, 300 generated answers, pieces of 1 to 13 characters); `test/webview.test.ts` checks that the first paragraph keeps its node. Not measured on a long real answer.
 
-## 1.28.0 (unreleased)
+## 1.28.0 (2026-12-22)
 
 Stable release. It follows 1.26.0 and bundles agent 1.9.0 and `zycode-daemon` 1.9.0 (1.26.0 had 1.8.0 of both). The workflow pins the agent of the release `v1.9.0` when it packages (`docs/RELEASING.md`, step 4). A user of 1.26.0 gets it as an update.
 

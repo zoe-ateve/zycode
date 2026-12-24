@@ -173,6 +173,8 @@ pub struct AgentConfig {
     pub post_edit_checks: PostEditChecksConfig,
     /// `[pdd_kit]`: the PDD Kit environment bridge ([`crate::pdd_kit`]). Off by default.
     pub pdd_kit: PddKitConfig,
+    /// `[mcp_apps] enabled`: show the pages of MCP tools ([`crate::mcp_apps`]). Off by default.
+    pub mcp_apps: bool,
     /// Notes for the user about settings that were dropped.
     pub notes: Vec<String>,
 }
@@ -218,6 +220,9 @@ pub struct AutoConfig {
     pub model: String,
     /// The seconds that the model has to answer.
     pub timeout_seconds: f64,
+    /// The same for a model that thinks before it answers. It is no key of the file: a
+    /// `timeout_seconds` in the file sets both.
+    pub thinking_timeout_seconds: f64,
     /// Folders that count like the project folder.
     pub extra_roots: Vec<String>,
     /// Globs that always ask, on top of the built-in list.
@@ -233,6 +238,7 @@ impl Default for AutoConfig {
             classifier: AutoClassifier::Model,
             model: String::new(),
             timeout_seconds: zycode_safety::classifier::DEFAULT_TIMEOUT_SECONDS,
+            thinking_timeout_seconds: zycode_safety::classifier::DEFAULT_THINKING_TIMEOUT_SECONDS,
             extra_roots: Vec::new(),
             protected: Vec::new(),
             bash_timeout_seconds: DEFAULT_AUTO_BASH_TIMEOUT_SECONDS,
@@ -324,6 +330,7 @@ fn read_auto(value: Option<&Toml>, notes: &mut Vec<String>) -> AutoConfig {
         match toml_number(raw) {
             Some(seconds) if seconds > 0.0 && seconds <= MAX_TIMEOUT_SECONDS => {
                 config.timeout_seconds = seconds;
+                config.thinking_timeout_seconds = seconds;
             }
             _ => notes.push(format!(
                 "timeout_seconds in [auto] must be a number above 0 and not above {}. Auto uses {} seconds.",
@@ -821,6 +828,31 @@ fn read_pdd_kit(value: Option<&Toml>, notes: &mut Vec<String>) -> PddKitConfig {
         }
     }
     config
+}
+
+/// `[mcp_apps]` of `agent.toml`: `enabled` (off by default). `pi-python` reads the same table.
+fn read_mcp_apps(value: Option<&Toml>, notes: &mut Vec<String>) -> bool {
+    let table = match value {
+        None => return false,
+        Some(Toml::Table(table)) => table,
+        Some(_) => {
+            notes.push("mcp_apps in agent.toml is not a table, and it is ignored.".into());
+            return false;
+        }
+    };
+    for key in table.keys().filter(|key| *key != "enabled") {
+        notes.push(format!(
+            "The key \"{key}\" in [mcp_apps] is not known, and it is ignored."
+        ));
+    }
+    match table.get("enabled") {
+        None => false,
+        Some(Toml::Boolean(enabled)) => *enabled,
+        Some(_) => {
+            notes.push("enabled in [mcp_apps] must be true or false. MCP Apps are off.".into());
+            false
+        }
+    }
 }
 
 /// One entry of `[[post_edit_checks.commands]]`: a file glob and a command.
@@ -1417,6 +1449,7 @@ pub fn load_config(home: &Path) -> AgentConfig {
     let task = read_task(table.get("task"), &mut notes);
     let post_edit_checks = read_post_edit_checks(table.get("post_edit_checks"), &mut notes);
     let pdd_kit = read_pdd_kit(table.get("pdd_kit"), &mut notes);
+    let mcp_apps = read_mcp_apps(table.get("mcp_apps"), &mut notes);
     if !advisor.model.is_empty() && !models.iter().any(|m| m.id == advisor.model) {
         notes.push(format!(
             "model in [advisor] is \"{}\", which is not the id of a model in [model] or [[models]]. The advisor tool is off.",
@@ -1463,6 +1496,7 @@ pub fn load_config(home: &Path) -> AgentConfig {
         task,
         post_edit_checks,
         pdd_kit,
+        mcp_apps,
         notes,
     }
 }
@@ -1860,6 +1894,7 @@ tokenizer = "llama"
         assert_eq!(auto.classifier, AutoClassifier::Rules);
         assert_eq!(auto.model, "judge");
         assert_eq!(auto.timeout_seconds, 30.0);
+        assert_eq!(auto.thinking_timeout_seconds, 30.0);
         assert_eq!(auto.extra_roots, ["/srv/data"]);
         assert_eq!(auto.protected, ["*.pem"]);
         assert_eq!(auto.bash_timeout_seconds, 60.5);

@@ -5,6 +5,7 @@ members = [
     "zycode-daemon",
     "zycode-ahp",
     "zycode-client",
+    "zycode-remote",
     "zycode-core",
     "zycode-llm",
     "zycode-tools",
@@ -17,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.9.0"
+version = "1.10.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/zy1233/zycode"
@@ -33,17 +34,18 @@ allow_attributes_without_reason = "warn"
 # takes no path-only dependency (scripts/tests/test_release_versions.py checks it). The crates
 # that `pi-rust` needs are published as `zycode-pi` and `zycode-pi-*` (`pi-rust` is another crate
 # on crates.io); each keeps its old library name, so the code still says `zycode_core` and so on.
-zycode-protocol = { path = "zycode-protocol", version = "1.9.0", package = "zycode-pi-protocol" }
-zycode-daemon = { path = "zycode-daemon", version = "1.9.0" }
-zycode-ahp = { path = "zycode-ahp", version = "1.9.0" }
-zycode-core = { path = "zycode-core", version = "1.9.0", package = "zycode-pi-core" }
-zycode-llm = { path = "zycode-llm", version = "1.9.0", package = "zycode-pi-llm" }
-zycode-tools = { path = "zycode-tools", version = "1.9.0", package = "zycode-pi-tools" }
-zycode-harness = { path = "zycode-harness", version = "1.9.0", package = "zycode-pi-harness" }
-zycode-safety = { path = "zycode-safety", version = "1.9.0", package = "zycode-pi-safety" }
-zycode-mcp = { path = "zycode-mcp", version = "1.9.0", package = "zycode-pi-mcp" }
-zycode-web = { path = "zycode-web", version = "1.9.0", package = "zycode-pi-web" }
-zycode-session = { path = "zycode-session", version = "1.9.0", package = "zycode-pi-session" }
+zycode-protocol = { path = "zycode-protocol", version = "1.10.0", package = "zycode-pi-protocol" }
+zycode-daemon = { path = "zycode-daemon", version = "1.10.0" }
+zycode-ahp = { path = "zycode-ahp", version = "1.10.0" }
+zycode-remote = { path = "zycode-remote", version = "1.10.0" }
+zycode-core = { path = "zycode-core", version = "1.10.0", package = "zycode-pi-core" }
+zycode-llm = { path = "zycode-llm", version = "1.10.0", package = "zycode-pi-llm" }
+zycode-tools = { path = "zycode-tools", version = "1.10.0", package = "zycode-pi-tools" }
+zycode-harness = { path = "zycode-harness", version = "1.10.0", package = "zycode-pi-harness" }
+zycode-safety = { path = "zycode-safety", version = "1.10.0", package = "zycode-pi-safety" }
+zycode-mcp = { path = "zycode-mcp", version = "1.10.0", package = "zycode-pi-mcp" }
+zycode-web = { path = "zycode-web", version = "1.10.0", package = "zycode-pi-web" }
+zycode-session = { path = "zycode-session", version = "1.10.0", package = "zycode-pi-session" }
 async-trait = "0.1"
 # The ACP schema types of the typed session service (`zycode-session`): the version that zypi uses
 # (tui/Cargo.lock, through `agent-client-protocol` 0.10.4), with the features that zypi turns on
@@ -61,6 +63,10 @@ grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
 similar = "2"
+# Tests only: random inputs.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+# TCP keepalive on the connections of paired devices; tokio has it already.
+socket2 = "0.6"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 tokio-util = "0.7"
@@ -70,6 +76,8 @@ dirs = "6"
 dunce = "1"
 futures-util = "0.3"
 getrandom = "0.3"
+# The name of this computer in a pairing link.
+gethostname = "1"
 hex = "0.4"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -91,4 +99,4 @@ uuid = { version = "1", features = ["v7", "v4", "serde"] }
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 # The frontmatter of a skill (`SKILL.md`), which pi-python reads with `yaml.safe_load`.
 yaml-rust2 = "0.13"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Pipes"] }

@@ -5,26 +5,33 @@ Subcommands:
   zycode daemon stop [--home PATH] [--force]
   zycode daemon install-service [--home PATH] [--daemon-bin PATH] [--dry-run]
   zycode daemon uninstall-service [--home PATH] [--dry-run]
+  zycode daemon pair [--home PATH] [--no-wait]
+  zycode daemon devices [--home PATH] [--json]
+  zycode daemon revoke [--home PATH] DEVICE
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 DEFAULT_PROTOCOL_VERSION = "0.2.0"
-CLIENT_VERSION = "1.9.0"
+CLIENT_VERSION = "1.10.0"
 SYSTEMD_UNIT_NAME = "zycode-daemon.service"
 LAUNCHD_LABEL = "dev.zycode.daemon"
 WINDOWS_TASK_NAME = "ZycodeDaemon"
+METHOD_NOT_FOUND = -32601
+PAIR_POLL_SECONDS = 1.0
 
 
 def resolve_daemon_home(explicit: Path | str | None = None) -> Path:
@@ -60,23 +67,20 @@ def read_discovery(home: Path) -> tuple[dict[str, Any], str] | None:
     return discovery, token
 
 
-def locate_daemon_binary(explicit: Path | str | None = None) -> str:
-    """Resolve `zycode-daemon` executable path or fall back to executable name."""
-    if explicit is not None:
-        raw = str(explicit).strip()
-        if raw:
-            return str(Path(raw).expanduser())
-    env_bin = os.environ.get("ZYCODE_DAEMON_BIN", "").strip()
-    if env_bin:
-        return env_bin
-    on_path = shutil.which("zycode-daemon")
-    if on_path:
-        return on_path
-    if os.name == "nt":
-        win_on_path = shutil.which("zycode-daemon.exe")
-        if win_on_path:
-            return win_on_path
-    return "zycode-daemon.exe" if os.name == "nt" else "zycode-daemon"
+def locate_daemon_binary(explicit: Path | str | None = None) -> str | None:
+    """The path of ``zycode-daemon``: *explicit* > ``ZYCODE_DAEMON_BIN`` > next to this program (as
+    in the bundle) > ``PATH``. None: it is not there. A service manager does not look in the
+    ``PATH`` of the user, so the path is always absolute."""
+    named = str(explicit or "").strip() or os.environ.get("ZYCODE_DAEMON_BIN", "").strip()
+    if named:
+        return str(Path(named).expanduser().absolute())
+    name = "zycode-daemon.exe" if os.name == "nt" else "zycode-daemon"
+    program = Path(sys.executable)
+    for folder in (program.parent, program.resolve().parent):
+        if (folder / name).is_file():
+            return str((folder / name).absolute())
+    on_path = shutil.which(name)
+    return str(Path(on_path).absolute()) if on_path else None
 
 
 def _detect_platform(requested: str) -> str:
@@ -163,8 +167,19 @@ def render_launchd_plist(daemon_bin: str, home: Path, *, ahp: bool = False) -> s
     )
 
 
+def _windows_user() -> str:
+    """The user as Windows names them: `DOMAIN\\user`, where the domain can be the computer."""
+    user = os.environ.get("USERNAME") or getpass.getuser()
+    domain = os.environ.get("USERDOMAIN")
+    return f"{domain}\\{user}" if domain else user
+
+
 def render_windows_task_xml(daemon_bin: str, home: Path, *, ahp: bool = False) -> str:
-    """Render Windows Task Scheduler XML (UTF-16/UTF-8 compatible) with `--idle-timeout-secs 0`."""
+    """Render Windows Task Scheduler XML (to be written as UTF-16) with `--idle-timeout-secs 0`.
+
+    The task belongs to the user who installs it: Windows takes a logon trigger for all users only
+    from an administrator. Without the two battery settings, it does not start on battery."""
+    user = xml_escape(_windows_user())
     args = [f'--home "{home}"', "--idle-timeout-secs 0"]
     if ahp:
         args.append("--ahp")
@@ -178,10 +193,20 @@ def render_windows_task_xml(daemon_bin: str, home: Path, *, ahp: bool = False) -
         "  <Triggers>\n"
         "    <LogonTrigger>\n"
         "      <Enabled>true</Enabled>\n"
+        f"      <UserId>{user}</UserId>\n"
         "    </LogonTrigger>\n"
         "  </Triggers>\n"
+        "  <Principals>\n"
+        '    <Principal id="Author">\n'
+        f"      <UserId>{user}</UserId>\n"
+        "      <LogonType>InteractiveToken</LogonType>\n"
+        "      <RunLevel>LeastPrivilege</RunLevel>\n"
+        "    </Principal>\n"
+        "  </Principals>\n"
         "  <Settings>\n"
         "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
         "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
         "    <AllowStartOnDemand>true</AllowStartOnDemand>\n"
         "    <Enabled>true</Enabled>\n"
@@ -390,9 +415,17 @@ def _cmd_stop(args: argparse.Namespace) -> int:
 
 
 def _cmd_install_service(args: argparse.Namespace) -> int:
-    home = resolve_daemon_home(args.home)
+    # The service starts in another folder.
+    home = resolve_daemon_home(args.home).absolute()
     platform = _detect_platform(args.platform)
     daemon_bin = locate_daemon_binary(args.daemon_bin)
+    if daemon_bin is None:
+        print(
+            "zycode daemon install-service: found no zycode-daemon next to this program or on "
+            "PATH. Give its path with --daemon-bin.",
+            file=sys.stderr,
+        )
+        return 1
     target = service_target_path(platform, home)
     content = render_service_definition(platform, daemon_bin, home, ahp=bool(args.ahp))
     if args.dry_run:
@@ -401,7 +434,8 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
         return 0
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    # The task file of Windows says that it is UTF-16.
+    target.write_text(content, encoding="utf-16" if platform == "windows" else "utf-8")
     print(f"Wrote service file: {target}")
 
     if platform == "linux" and shutil.which("systemctl"):
@@ -412,17 +446,12 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
         _run_best_effort(["launchctl", "bootout", f"gui/{uid}", str(target)], quiet_error=True)
         _run_best_effort(["launchctl", "bootstrap", f"gui/{uid}", str(target)])
     elif platform == "windows" and shutil.which("schtasks"):
-        _run_best_effort(
-            [
-                "schtasks",
-                "/Create",
-                "/F",
-                "/TN",
-                WINDOWS_TASK_NAME,
-                "/XML",
-                str(target),
-            ]
-        )
+        create = ["schtasks", "/Create", "/F", "/TN", WINDOWS_TASK_NAME, "/XML", str(target)]
+        if not _run_best_effort(create):
+            print("zycode daemon install-service: the service is not installed.", file=sys.stderr)
+            return 1
+        # The task waits for the next login. The services of the other systems start now.
+        _run_best_effort(["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME])
     return 0
 
 
@@ -455,17 +484,129 @@ def _cmd_uninstall_service(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_best_effort(cmd: list[str], *, quiet_error: bool = False) -> None:
+class _RemoteError(Exception):
+    """What went wrong, for the user."""
+
+
+def _call_running(home: Path, calls: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The results of ``calls`` from the daemon that runs in ``home``."""
+    found = read_discovery(home)
+    not_running = (
+        f"zycode-daemon is not running under {home}. The desktop app and `zypi attach` start it; "
+        "`zycode daemon install-service` keeps it running."
+    )
+    if found is None:
+        raise _RemoteError(not_running)
+    discovery, token = found
+    try:
+        endpoint = str(discovery.get("ipc_endpoint") or "")
+        responses = _ipc_rpc_sequence(endpoint, token, calls)
+    except (OSError, RuntimeError) as exc:
+        raise _RemoteError(f"{not_running} ({exc})") from exc
+    results = []
+    for response in responses[1:]:
+        error = response.get("error")
+        if error is not None:
+            if error.get("code") == METHOD_NOT_FOUND:
+                version = discovery.get("daemon_version")
+                raise _RemoteError(
+                    f"the running zycode-daemon ({version}) is too old for paired devices. "
+                    "Stop it with `zycode daemon stop` and start the new one."
+                )
+            raise _RemoteError(str(error.get("message") or error))
+        results.append(response.get("result") or {})
+    return results
+
+
+def _remote_devices(home: Path) -> dict[str, Any]:
+    return _call_running(home, [("zycode/remote/devices", {})])[0]
+
+
+def _cmd_pair(args: argparse.Namespace) -> int:
+    home = resolve_daemon_home(args.home)
+    before, made = _call_running(
+        home, [("zycode/remote/devices", {}), ("zycode/remote/pair_start", {})]
+    )
+    minutes = round((made["expires_at_ms"] / 1000 - time.time()) / 60)
+    print(made["link"])
+    print()
+    print(f"Open this link on the device. It works once, for {minutes} minutes.")
+    print("Keep it secret: who uses it first can run commands on this computer.")
+    if args.no_wait:
+        return 0
+
+    # A device that pairs again keeps its id, and gets a new time.
+    known = {(d["id"], d["created_at_ms"]) for d in before["devices"]}
+    print("Waiting for the device (Ctrl+C ends the wait; the link stays valid) ...", flush=True)
+    try:
+        while time.time() * 1000 < made["expires_at_ms"]:
+            time.sleep(PAIR_POLL_SECONDS)
+            for device in _remote_devices(home)["devices"]:
+                if (device["id"], device["created_at_ms"]) not in known:
+                    print(f"Paired: {device['name']}")
+                    return 0
+    except KeyboardInterrupt:
+        print()
+        return 130
+    print("The link expired, and no device used it. Run the command again.", file=sys.stderr)
+    return 1
+
+
+def _cmd_devices(args: argparse.Namespace) -> int:
+    shown = _remote_devices(resolve_daemon_home(args.home))
+    if args.json:
+        print(json.dumps(shown, indent=2, ensure_ascii=False))
+        return 0
+    if shown.get("listen"):
+        print(f"Remote access: on, {shown['listen']}")
+    elif shown.get("problem"):
+        print(f"Remote access: not available: {shown['problem']}")
+    else:
+        print("Remote access: off")
+    for device in shown["devices"]:
+        seen = device.get("last_seen_at_ms")
+        state = "connected" if device["connected"] else f"last seen {_local_time(seen)}"
+        paired = _local_time(device["created_at_ms"])
+        print(f"  {device['id']}  {device['name']}  (paired {paired}, {state})")
+    if not shown["devices"]:
+        print("  no paired devices")
+    return 0
+
+
+def _local_time(ms: int | None) -> str:
+    return "never" if ms is None else time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
+
+
+def _cmd_revoke(args: argparse.Namespace) -> int:
+    home = resolve_daemon_home(args.home)
+    devices = _remote_devices(home)["devices"]
+    # A device chooses its name, so the id comes first: no name can stand for another device.
+    matches = [d for d in devices if d["id"] == args.device]
+    matches = matches or [d for d in devices if d["name"] == args.device]
+    if len(matches) != 1:
+        why = "several devices have the name" if matches else "no paired device has the id or name"
+        raise _RemoteError(f"{why} {args.device!r}; see `zycode daemon devices` and give the id")
+    device = matches[0]
+    if not _call_running(home, [("zycode/remote/revoke", {"id": device["id"]})])[0]["revoked"]:
+        raise _RemoteError(f"the device {device['name']!r} is not paired any more")
+    print(f"Revoked: {device['name']}. Its connections are closed.")
+    print("A turn that it started goes on: look at the running sessions, and stop it if needed.")
+    return 0
+
+
+def _run_best_effort(cmd: list[str], *, quiet_error: bool = False) -> bool:
+    """Run *cmd* and say what went wrong. True: it worked."""
     try:
         proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
     except OSError as exc:
         if not quiet_error:
             print(f"note: failed to run {' '.join(cmd)}: {exc}", file=sys.stderr)
-        return
+        return False
     if proc.returncode != 0 and not quiet_error:
         detail = (proc.stderr or proc.stdout).strip()
         if detail:
             print(f"note: {' '.join(cmd)}: {detail}", file=sys.stderr)
+    return proc.returncode == 0
 
 
 def build_daemon_parser() -> argparse.ArgumentParser:
@@ -533,6 +674,24 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show target path without modifying files or services.",
     )
+
+    p_pair = sub.add_parser(
+        "pair",
+        help="Make a link that lets one device (a phone, another computer) use this daemon.",
+    )
+    p_pair.add_argument(
+        "--no-wait", action="store_true", help="Print the link and do not wait for the device."
+    )
+    p_devices = sub.add_parser("devices", help="List the paired devices.")
+    p_devices.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_revoke = sub.add_parser(
+        "revoke", help="Take the access of a paired device away and close its connections."
+    )
+    p_revoke.add_argument("device", metavar="DEVICE", help="The id or the name of the device.")
+    for command in (p_pair, p_devices, p_revoke):
+        command.add_argument(
+            "--home", type=Path, default=None, help="Override ZYCODE_HOME directory."
+        )
     return parser
 
 
@@ -547,5 +706,12 @@ def run_daemon_cli(argv: list[str]) -> int:
         return _cmd_install_service(args)
     if args.subcommand == "uninstall-service":
         return _cmd_uninstall_service(args)
+    remote = {"pair": _cmd_pair, "devices": _cmd_devices, "revoke": _cmd_revoke}
+    if args.subcommand in remote:
+        try:
+            return remote[args.subcommand](args)
+        except _RemoteError as exc:
+            print(f"zycode daemon {args.subcommand}: {exc}", file=sys.stderr)
+            return 1
     parser.error(f"unknown daemon subcommand: {args.subcommand}")
     return 2

@@ -1,8 +1,11 @@
 import { Scroll, Text, View } from "nsh";
-import { Button, TextView } from "nsh/base";
+import { Button } from "nsh/base";
+import { ThemedTextView as TextView } from "./ThemedTextView";
 import { t } from "./i18n";
 import { AppIcon } from "./icons";
+import { optionName, planQuestion } from "./planApproval";
 import type { AdeStore } from "./store";
+import { AppTooltip } from "./tooltip";
 import type { PendingApproval } from "./types";
 
 function isProjectTrustApproval(ap: PendingApproval): boolean {
@@ -59,14 +62,15 @@ export function ApprovalCenter(props: { store: AdeStore }) {
                       </Text>
                       <Button
                         testID={`approval-jump-${ap.request_id}`}
+                        accessibilityLabel={t("approvals.jumpToSession")}
+                        tooltip={<AppTooltip label={t("approvals.jumpToSession")} />}
                         onPress={() => {
                           void store.selectSession(ap.session_id);
                           store.activeTab.set("chat");
                         }}
-                        class="min-h-7 flex-row items-center justify-center gap-1 rounded border border-border bg-background px-2.5 py-1 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                        class="min-h-7 min-w-7 items-center justify-center rounded border border-border bg-background px-1.5 py-1 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         <AppIcon name="external-link" size={12} class="tint-foreground" />
-                        <Text class="text-xs text-foreground">{t("approvals.jumpToSession")}</Text>
                       </Button>
                     </View>
                   </View>
@@ -133,16 +137,13 @@ export function ApprovalCenter(props: { store: AdeStore }) {
               );
             }
 
+            const plan = planQuestion(ap);
             const hasAllowOnce =
               !ap.options?.length || Boolean(ap.options.some((o) => o.kind === "allow_once"));
             const hasAllowAlways = Boolean(ap.options?.some((o) => o.kind === "allow_always"));
-            const onceLabel =
-              ap.options?.find((o) => o.kind === "allow_once")?.name ?? t("approvals.allowOnce");
-            const alwaysLabel =
-              ap.options?.find((o) => o.kind === "allow_always")?.name ??
-              t("approvals.allowAlways");
-            const rejectLabel =
-              ap.options?.find((o) => o.kind === "reject_once")?.name ?? t("approvals.reject");
+            const onceLabel = optionName(ap, "allow_once") ?? t("approvals.allowOnce");
+            const alwaysLabel = optionName(ap, "allow_always") ?? t("approvals.allowAlways");
+            const rejectLabel = optionName(ap, "reject_once") ?? t("approvals.reject");
 
             return (
               <View
@@ -153,7 +154,7 @@ export function ApprovalCenter(props: { store: AdeStore }) {
                   <View class="flex-row items-center gap-2 flex-1 min-w-0">
                     <Text class="shrink-0 text-xs font-semibold text-warn">⚠</Text>
                     <Text class="flex-1 min-w-0 line-clamp-2 text-sm font-semibold text-foreground">
-                      {`${ap.tool_name} · ${ap.request_id}`}
+                      {plan ? plan.title : `${ap.tool_name} · ${ap.request_id}`}
                     </Text>
                   </View>
                   <View class="shrink-0 flex-row items-center gap-2">
@@ -165,32 +166,50 @@ export function ApprovalCenter(props: { store: AdeStore }) {
                     </Text>
                     <Button
                       testID={`approval-jump-${ap.request_id}`}
+                      accessibilityLabel={t("approvals.jumpToSession")}
+                      tooltip={<AppTooltip label={t("approvals.jumpToSession")} />}
                       onPress={() => {
                         void store.selectSession(ap.session_id);
                         store.activeTab.set("chat");
                       }}
-                      class="min-h-7 flex-row items-center justify-center gap-1 rounded border border-border bg-background px-2.5 py-1 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                      class="min-h-7 min-w-7 items-center justify-center rounded border border-border bg-background px-1.5 py-1 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <AppIcon name="external-link" size={12} class="tint-foreground" />
-                      <Text class="text-xs text-foreground">{t("approvals.jumpToSession")}</Text>
                     </Button>
                   </View>
                 </View>
 
-                <Text class="w-full min-w-0 text-xs font-medium text-foreground">{ap.summary}</Text>
+                {plan ? (
+                  <Scroll
+                    class="max-h-96 w-full min-w-0 rounded-lg border border-border bg-background"
+                    contentClass="p-3"
+                  >
+                    <TextView
+                      testID={`approval-plan-${ap.request_id}`}
+                      markdown={plan.plan}
+                      selectable
+                      class="w-full min-w-0 text-sm text-foreground"
+                    />
+                  </Scroll>
+                ) : (
+                  <View class="w-full gap-3 min-w-0">
+                    <Text class="w-full min-w-0 text-xs font-medium text-foreground">
+                      {ap.summary}
+                    </Text>
+                    <Scroll
+                      class="max-h-56 w-full min-w-0 rounded-lg border border-border bg-background"
+                      contentClass="p-3"
+                    >
+                      <TextView
+                        markdown={`\`\`\`json\n${JSON.stringify(ap.payload, null, 2)}\n\`\`\``}
+                        selectable
+                        class="w-full min-w-0 text-xs text-foreground"
+                      />
+                    </Scroll>
+                  </View>
+                )}
 
-                <Scroll
-                  class="max-h-56 w-full min-w-0 rounded-lg border border-border bg-background"
-                  contentClass="p-3"
-                >
-                  <TextView
-                    markdown={`\`\`\`json\n${JSON.stringify(ap.payload, null, 2)}\n\`\`\``}
-                    selectable
-                    class="w-full min-w-0 text-xs text-foreground"
-                  />
-                </Scroll>
-
-                {!hasAllowAlways ? (
+                {!hasAllowAlways && !plan ? (
                   <Text class="w-full min-w-0 text-xs text-muted-foreground">
                     {t("approvals.onceOnlyHint")}
                   </Text>
