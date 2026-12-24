@@ -4,6 +4,7 @@ pub mod ahp;
 pub mod engine;
 pub mod keychain;
 pub mod lifecycle;
+pub mod remote;
 pub mod session_bus;
 pub mod transport;
 pub mod workspace;
@@ -74,6 +75,9 @@ pub struct DaemonConfig {
     pub rust_worker: PythonWorkerConfig,
     /// Agent Host Protocol endpoint (`None`: off). See [`ahp`].
     pub ahp: Option<ahp::AhpConfig>,
+    /// The port for paired devices. `None`: what `[daemon.remote]` of `<home>/agent.toml` says,
+    /// and without that section the daemon opens none. See [`remote`].
+    pub remote: Option<remote::RemoteConfig>,
     /// The version the daemon reports in `daemon.json` and the handshake (`None`: this build's).
     /// For tests of a client that replaces an older daemon; the program has no flag for it.
     pub reported_version: Option<String>,
@@ -91,6 +95,7 @@ impl Default for DaemonConfig {
             python_worker: PythonWorkerConfig::discover(),
             rust_worker: PythonWorkerConfig::discover_rust(),
             ahp: None,
+            remote: None,
             reported_version: None,
         }
     }
@@ -117,6 +122,8 @@ pub struct DaemonState {
     rust_worker: PythonWorkerConfig,
     sessions: Mutex<HashMap<String, ManagedSession>>,
     standby: Mutex<Option<JoinHandle<Result<PreparedPythonChild, EngineError>>>>,
+    /// The paired devices, their connections and the open pairing link.
+    remote: Arc<remote::RemoteAccess>,
     /// Ids of sessions as they are created or loaded (the AHP host follows them).
     session_added_tx: broadcast::Sender<String>,
     /// Sessions that open in or leave the daemon, for every `zycode/*` connection
@@ -319,6 +326,22 @@ impl DaemonState {
     /// change needs no restart.
     pub fn remote_always_approve_allowed(&self) -> bool {
         zycode_protocol::read_daemon_remote_always_approve(&self.home)
+    }
+
+    /// Run `work` on the paired devices. It reads and writes files, so it runs on a thread for
+    /// such work.
+    pub(crate) async fn with_remote<T, E>(
+        &self,
+        work: impl FnOnce(&remote::RemoteAccess) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        let remote = Arc::clone(&self.remote);
+        tokio::task::spawn_blocking(move || work(&remote))
+            .await
+            .expect("the work on the paired devices does not panic")
     }
 
     async fn check_permission_mode_allowed(
@@ -1018,6 +1041,15 @@ impl DaemonServer {
             None => None,
         };
 
+        let remote_config = match config.remote {
+            Some(remote) => Ok(Some(remote)),
+            None => zycode_protocol::read_daemon_remote_listen(&home)
+                .map(|listen| listen.map(remote::RemoteConfig::new)),
+        };
+        if let Err(why) = &remote_config {
+            tracing::error!(why, "remote access stays off");
+        }
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let state = Arc::new(DaemonState {
             home: home.clone(),
@@ -1036,6 +1068,7 @@ impl DaemonServer {
             rust_worker: config.rust_worker,
             sessions: Mutex::new(HashMap::new()),
             standby: Mutex::new(None),
+            remote: Arc::new(remote::RemoteAccess::new(home.clone(), remote_config)),
             session_added_tx: broadcast::channel(256).0,
             sessions_changed_tx: broadcast::channel(256).0,
             shutdown_tx,
@@ -1137,8 +1170,15 @@ impl DaemonServer {
             ahp_port = Some(port);
         }
 
+        // A daemon that ends cannot be reached: with remote access on, it does not end by itself.
+        let mut idle_timeout = config.idle_timeout;
+        if let Some(listener) = remote::RemoteListener::open(Arc::clone(&state)).await {
+            idle_timeout = None;
+            tasks.push(tokio::spawn(listener.run()));
+        }
+
         // RM-2 decoupled idle exit task: never exits while active turns, pending approvals, or attached clients exist.
-        if let Some(idle_timeout) = config.idle_timeout {
+        if let Some(idle_timeout) = idle_timeout {
             let idle_state = Arc::clone(&state);
             tasks.push(tokio::spawn(async move {
                 let check_every =

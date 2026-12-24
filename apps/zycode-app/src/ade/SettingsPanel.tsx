@@ -4,6 +4,7 @@ import { ThemedInput } from "./ThemedInput";
 import type { TranslationKey } from "nsh/i18n";
 import { type LocalePref, resolvedLocaleName, t } from "./i18n";
 import { AppIcon, type IconName } from "./icons";
+import { RemoteAccessCard } from "./RemoteAccessCard";
 import type { AdeStore, ColorSchemePref } from "./store";
 import { AppTooltip } from "./tooltip";
 import type { Updater } from "./updater";
@@ -1801,6 +1802,12 @@ export function SettingsPanel(props: { store: AdeStore; updater?: Updater }) {
                 </Button>
               </View>
             </View>
+
+            <RemoteAccessCard
+              remote={store.remoteAccess}
+              connected={() => store.connected()}
+              copy={store.copyTextToClipboard}
+            />
 
             <View
               testID="settings-home-card"
