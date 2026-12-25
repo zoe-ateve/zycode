@@ -186,7 +186,9 @@ def create_web_search_tool() -> dict[str, Any]:
 
     return ToolDefinition(
         name="web_search",
-        description="Search the web for real-time information using Brave, Tavily, SearXNG, or Ateve",
+        description=(
+            "Search the web for real-time information using Brave, Tavily, SearXNG, or Ateve"
+        ),
         parameters=WebSearchParams,
         execute=web_search_execute,
         label="Web Search",
